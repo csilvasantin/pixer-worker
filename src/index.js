@@ -3704,7 +3704,10 @@ async function signageNowPostHandler(req, env) {
   const screen = String(body.screen || '').slice(0, 60);
   if (!/^[a-z0-9_-]+$/i.test(screen)) return json({ error: 'bad-screen' }, { status: 400 });
   const item = (body.item && typeof body.item === 'object') ? body.item : null;
-  const sig = nowItemSig(item);
+  const itemSig = nowItemSig(item);
+  const sig = screen === 'corsair-galleon-100' && item?.playback?.wheelControl === true
+    ? JSON.stringify([itemSig, item.playback.wheelMuted === true, item.playback.paused === true, String(item.playlist?.selection || '').slice(0, 64)])
+    : itemSig;
   if (sig.length > 8000) return json({ error: 'too-big', max: 8000 }, { status: 413 });
   const now = Date.now();
   const ownership = await signageClaimOwner(env, screen, body, req, now);
