@@ -4229,7 +4229,7 @@ function telegramHelpText(env) {
 async function tgImportDedup(env, chatId, link) {
   const srcKey = await importSourceKeyResolved(link).catch(() => null);
   if (!srcKey || !env.STOCK_BUCKET) return { handled: false, release: async () => {} };
-  let owner = await stockLiveSourceOwner(env, srcKey);
+  let owner = await stockLiveSourceOwner(env, srcKey) || await stockLiveSourceOwner(env, srcKey + ':video') || await stockLiveSourceOwner(env, srcKey + ':audio');
   if (!owner) {
     // Piezas importadas antes de las reservas: se buscan por su enlace en el índice.
     try {
@@ -4273,7 +4273,9 @@ async function tgEncolarCapsula(env, req, chatId, link, flags, info = {}) {
     let orientacion = info.orientacion || null;
     if (!orientacion) {
       const srcKey = await importSourceKeyResolved(link).catch(() => null);
-      const owner = srcKey && env.STOCK_BUCKET ? await stockLiveSourceOwner(env, srcKey).catch(() => null) : null;
+      const owner = srcKey && env.STOCK_BUCKET
+        ? await stockLiveSourceOwner(env, srcKey + ':video') || await stockLiveSourceOwner(env, srcKey)
+        : null;
       orientacion = owner?.orientacion || null;
     }
     const origin = 'https://admira.studio';
@@ -6097,6 +6099,13 @@ export async function stockPublishHandler(req, env, ctx) {
   const srcLink = [prompt, sourceUrl].map(v => String(v || '').trim()).find(v => /^https?:\/\//i.test(v)) || '';
   srcKey = (!externalId && !compositionIn && STOCK_URL_IMPORT_MOTORS.includes(String(motor || '')) && srcLink)
     ? await importSourceKeyResolved(srcLink) : null;
+  const mediaVariant = srcKey && ['audio', 'video'].includes(type);
+  if (mediaVariant) {
+    const legacyKey = srcKey;
+    srcKey = legacyKey + ':' + type;
+    const legacy = await stockLiveSourceOwner(env, legacyKey);
+    if (legacy?.type === type) return reusedResponse(legacy.id, 'duplicate_source', legacy);
+  }
   if (srcKey) {
     const srcOwner = await stockLiveSourceOwner(env, srcKey);
     if (srcOwner && srcOwner.id !== id) return reusedResponse(srcOwner.id, 'duplicate_source', srcOwner);
@@ -6105,7 +6114,7 @@ export async function stockPublishHandler(req, env, ctx) {
     const recentId = await stockRecentLookup(env, recentInput);
     if (recentId) {
       const recentMeta = await stockMetaById(env, recentId);
-      if (recentMeta) return reusedResponse(recentId, 'duplicate_recent', recentMeta);
+      if (recentMeta && (!mediaVariant || recentMeta.type === type)) return reusedResponse(recentId, 'duplicate_recent', recentMeta);
     }
   }
 
