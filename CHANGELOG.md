@@ -1,3 +1,8 @@
+# v.21.11.2026.r1.16:03 · Importar: #idea, descripción y cola con prioridad
+
+- ES: toda importación (web de admira.studio/pixeria.com —URL, archivos locales, extensión de Chrome— y Telegram) entra con `#idea` y `#prioridad2` (al final de la cola genérica). `#prioridadN` (0-9, también «#prioridad N») se respeta. `#corsair` (o `#galleon`, `#corsair-galleon-100`) la manda a la cola de la playlist del teclado Corsair en vez de la genérica. Si el comentario no describe nada (vacío o solo hashtags), se guarda una descripción automática (Gemini; si no hay, título/descripción de origen) para poder buscarla. Meta nueva: `prioridad`, `cola`, `colaAt`, `descripcionAuto`. Nuevo `GET /stock/cola?cola=general|corsair` (orden: prioridad ascendente y llegada). Lo creado con IA o el Adaptador no cambia. Código: `src/import-cola.mjs`; pruebas `test/import-cola.test.mjs`.
+- EN: imports default to `#idea` + `#prioridad2` (end of the generic queue); `#corsair` routes to the Corsair keyboard playlist queue; automatic description when the comment has none; `GET /stock/cola`.
+
 # v.27.10.2026.r2.23:49 · Assets PNG + JSON
 
 Optional PNG-bound sprite metadata survives Stock and wallet storage. Verified duplicate conflicts keep existing IDs and placement. Metadata-free legacy files retain behavior. / Datos de sprite ligados al PNG conservados en Stock y monedero; los conflictos no reemplazan IDs ni huella.

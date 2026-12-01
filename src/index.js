@@ -71,6 +71,7 @@ import {
 } from './stock-poster.mjs';
 import { CAPSULA_MAX_BYTES, validateEditableCapsula, boundedJson, capsuleWriteAuthorized, stockCapsulaHandler, capsulaLegacyGuion, capsulePreviewKey, capsuleHttps, CAPSULA_REVIEW_PREFIX, capsuleReviewKey, capsuleReviewJobs } from './stock-capsula-editor.mjs';
 import { parseImportFlags, buildCapsulaEncargo } from './telegram-capsula.mjs';
+import { esImportacion, importDefaults, withImportTags, importComment, descripcionRespaldo, textoLibre, colaItems, COLA_GENERAL, COLAS_PLAYLIST } from './import-cola.mjs';
 import { CAPSULA_URL_JOB_PREFIX, CAPSULA_URL_TAGS, capsulaUrlKind, capsulaUrlRef, capsulaUrlJobKey, capsulaUrlPrompt, normalizeCapsulaGuion, CAPSULA_BOT, capsulaUrlExisting, capsulaUrlStatus, sanitizeCapsuleSource, capsulaSuperseded, campanaUrlPrompt, normalizeCampanaBorrador } from './capsula-url.mjs';
 import { LIMITES, esErrorLimite, respuestaLimite, conLimite, fetchConLimite, pedirConLimite, crearPresupuesto, conReintentos } from './fetch-limite.mjs';
 // ▤ Creación de Xpacios · «Con foto o vídeo» (DCL-ddf3203078fe9471f3796130): POST /xpacio/estimar.
@@ -150,7 +151,7 @@ function corsHeaders(req) {
 }
 
 // Sello de la versión publicada (norma 07: v.DD.MM.AAAA.rN.HH:MM). Se lee en GET /healthz.
-const WORKER_VERSION = 'v.27.10.2026.r2.23:49';
+const WORKER_VERSION = 'v.21.11.2026.r1.16:03';
 
 function json(body, init = {}) {
   return new Response(JSON.stringify(body), {
@@ -4179,7 +4180,7 @@ async function handleTelegramAttachment(env, ctx, req, chatId, msg, media) {
     }
     const pubReq = new Request(new URL('/stock/publish', req.url).toString(), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: media.kind, motor: 'Telegram Import', base64: bytesToB64(bytes), mime, comment: caption, title: caption ? caption.slice(0, 80) : null }),
+      body: JSON.stringify({ type: media.kind, motor: 'Telegram Import', base64: bytesToB64(bytes), mime, comment: caption, title: textoLibre(caption).slice(0, 80) || null }),
     });
     const pr = await stockPublishHandler(pubReq, env, ctx); // notifica el éxito él mismo
     if (!pr.ok) {
@@ -4215,6 +4216,8 @@ function telegramHelpText(env) {
     '<b>Qué puedes escribirle</b>',
     '• Pega una URL (YouTube, TikTok, LinkedIn, imagen…) o manda una foto/vídeo → lo importa al Stock de pixeria.com.',
     '• Añade #capsula tras la URL → además encola una cápsula de conocimiento (auto-aprobada); #formato → cápsula en vertical y horizontal.',
+    '• Todo lo importado entra con #idea y #prioridad2 (al final de la cola genérica). Escribe una descripción tras la URL o en el pie para buscarlo luego; si no, se genera sola.',
+    '• #corsair → a la cola de la playlist del teclado Corsair en vez de la genérica · #prioridad1 (o 0) → delante. Ej.: <code>https://youtu.be/… #corsair #prioridad2 demo del teclado</code>',
     '• /avisosaqui → los avisos de publicación en Stock llegan a este chat · /avisosdonde → dónde van ahora.',
     '• /help → este mensaje.',
     '',
@@ -4593,15 +4596,18 @@ const STOCK_CATEGORIES = ['atraer', 'producto', 'promo', 'marca', 'animaciones',
 async function generateAutoMeta(env, info) {
   const empty = { tags: [], audience: 'all', category: 'producto' };
   if (!env.GEMINI_API_KEY) return empty;
-  const { title = '', prompt = '', comment = '', type = '', motor = '', importContext = null, frames = [] } = info || {};
+  const { title = '', prompt = '', comment = '', type = '', motor = '', importContext = null, frames = [], wantDescription = false } = info || {};
   const samples = importContext ? visualSamples(frames) : [];
   if (!title && !prompt && !comment && !importContext?.description && !samples.length) return empty;
 
   const ask =
     'Eres un clasificador de creatividades para cartelería digital (DOOH) de retail. ' +
     'Devuelve SOLO JSON válido con este formato EXACTO:\n' +
-    '{"tags":["t1","t2","t3"],"audience":"f|m|all","category":"atraer|producto|promo|marca"}\n\n' +
+    (wantDescription
+      ? '{"tags":["t1","t2","t3"],"audience":"f|m|all","category":"atraer|producto|promo|marca","descripcion":"..."}\n\n'
+      : '{"tags":["t1","t2","t3"],"audience":"f|m|all","category":"atraer|producto|promo|marca"}\n\n') +
     'Reglas:\n' +
+    (wantDescription ? '- descripcion: 1-2 frases en español (máx. 240 caracteres) que describan de qué trata el contenido para poder encontrarlo luego en un buscador. Solo lo que apoyen los datos; sin hashtags, sin emojis.\n' : '') +
     (importContext
       ? '- tags: hasta 8 etiquetas cortas para búsqueda. Incluye tema, género, años concretos y década SOLO cuando los apoyen las notas, descripción, título o texto legible de los fotogramas. Music se normaliza a música. No inventes años, artistas ni marcas. Las etiquetas NO son destinos de emisión.\n'
       : '- tags: EXACTAMENTE 3 etiquetas cortas (1-2 palabras, minúsculas, sin emojis) para buscar el asset.\n') +
@@ -4647,7 +4653,8 @@ async function generateAutoMeta(env, info) {
       .slice(0, importContext ? 8 : 3);
     const audience = STOCK_AUDIENCES.includes(parsed.audience) ? parsed.audience : 'all';
     const category = STOCK_CATEGORIES.includes(parsed.category) ? parsed.category : 'producto';
-    return { tags, audience, category, ...(importContext ? { visualFrames: samples.length, model: 'gemini-2.5-flash' } : {}) };
+    const descripcion = wantDescription && typeof parsed.descripcion === 'string' ? parsed.descripcion.replace(/\s+/g, ' ').trim().slice(0, 400) : '';
+    return { tags, audience, category, ...(descripcion ? { descripcion } : {}), ...(importContext ? { visualFrames: samples.length, model: 'gemini-2.5-flash' } : {}) };
   } catch {
     return empty;
   }
@@ -6292,8 +6299,14 @@ export async function stockPublishHandler(req, env, ctx) {
   // Se llama siempre (audience/category nunca llegan del frontend); las tags
   // solo se sobrescriben si el frontend no mandó ninguna.
   let audience = 'all', category = 'producto', tagging = null;
+  // Importaciones (web y Telegram): #idea, #prioridadN (2 por defecto) y cola; descripción automática si no la hay.
+  const importa = esImportacion(motor) && !isKnowledgeCapsule && !externalId;
+  const colaDefaults = importa ? importDefaults({ comment, title, prompt, tags: body.tags }) : null;
+  const pideDescripcion = !!colaDefaults && !textoLibre(comment);
+  let descripcionAuto = '';
   try {
-    const auto = await generateAutoMeta(env, { title, prompt, comment, type, motor, importContext, frames:body.analysisFrames });
+    const auto = await generateAutoMeta(env, { title, prompt, comment, type, motor, importContext, frames:body.analysisFrames, wantDescription:pideDescripcion });
+    if (auto.descripcion) descripcionAuto = auto.descripcion;
     if (importContext) {
       tags = inferredSearchTags({manual:tags || [],comment,title,description:importContext.description,generated:auto.tags});
       tagging = taggingEvidence(importContext,{title,comment},auto);
@@ -6326,6 +6339,14 @@ export async function stockPublishHandler(req, env, ctx) {
   // según el formato que pidió; si la validación trae ancho/alto reales del máster, manda la realidad.
   const honestas = etiquetasHonestas(tags, measuredDimensions);
   tags = honestas.tags;
+  let commentGuardado = comment, descripcionGenerada = false;
+  if (colaDefaults) {
+    tags = withImportTags(tags, colaDefaults, importContext ? SEARCH_TAGS_MAX : STOCK_TAGS_MAX, [quality, 'vertical', 'horizontal', 'portrait', 'landscape', 'cuadrado']);
+    if (pideDescripcion) {
+      const c = importComment(comment, descripcionAuto || descripcionRespaldo({ title: textoLibre(title), sourceDescription: importContext?.description, prompt: prompt || sourceUrl, type, motor }));
+      commentGuardado = c.comment; descripcionGenerada = c.auto;
+    }
+  }
 
   let meta = {
     id,
@@ -6333,8 +6354,9 @@ export async function stockPublishHandler(req, env, ctx) {
     motor: String(motor).slice(0, 80),
     prompt: String(prompt || '').slice(0, 1000),
     title: title ? String(title).slice(0, 300) : null,
-    comment: comment ? String(comment).slice(0, 2000) : null,
+    comment: commentGuardado ? String(commentGuardado).slice(0, 2000) : null,
     tags: tags || [],
+    ...(colaDefaults ? { prioridad: colaDefaults.prioridad, cola: colaDefaults.cola, colaAt: new Date(ts).toISOString(), ...(descripcionGenerada ? { descripcionAuto: true } : {}) } : {}),
     ...(importContext ? {routingSource:importRoutingSource(comment,body.tags),searchContext:importContext,tagging} : {}),
     orientacion: honestas.orientacion,                                   // vertical|horizontal|cuadrado según el máster real (null si no se midió)
     ancho: (measuredDimensions && measuredDimensions.ancho) || null,
@@ -8560,6 +8582,7 @@ export function screenCacheSignature(ready, total, downloading, contents = []) {
   });
 }
 const SCREEN_CACHE_TTL = 600;             // 10 min sin reporte → el inventario caduca
+const SCREEN_CACHE_MIN_MS = 120 * 1000;   // tope duro: 1 escritura/pantalla cada 2 min
 const SCREEN_CACHE_REFRESH_MS = 420 * 1000; // sin cambios se reescribe como mucho cada 7 min (era 60 s)
 async function screenCacheHandler(req, env, url) {
   if (!env.SIGNAGE_KV) return json({ error: 'kv-not-bound' }, { status: 500 });
@@ -8577,6 +8600,10 @@ async function screenCacheHandler(req, env, url) {
   const now = Date.now(), sig = screenCacheSignature(ready, rec.total, downloading, contents);
   let prev = null; try { prev = JSON.parse(await env.SIGNAGE_KV.get('screen:cache:' + screen) || 'null'); } catch (e) {}
   if (prev && prev.__sig === sig && (now - (prev.at || 0)) < SCREEN_CACHE_REFRESH_MS) return json({ ok: true, screen, throttled: 'unchanged', at: prev.at });
+  // 20-nov-2026 (KV al 80 %): varias pestañas de canal por pantalla con inventarios distintos
+  // alternaban la firma y cada POST (~50/min desde 4 pantallas) era una escritura. Como mucho
+  // una escritura por pantalla cada 2 min, cambie o no la firma.
+  if (prev && (now - (prev.at || 0)) < SCREEN_CACHE_MIN_MS) return json({ ok: true, screen, throttled: 'min-interval', at: prev.at });
   rec.__sig = sig;
   if (!(await reserveKvWrite(env, now))) return json({ ok: true, screen, throttled: kvWriteDenyReason(env) });
   try { await env.SIGNAGE_KV.put('screen:cache:' + screen, JSON.stringify(rec), { expirationTtl: SCREEN_CACHE_TTL }); } catch (e) {}
@@ -8985,6 +9012,12 @@ export default {
         res = await stockListHandler(req, env, url);
       } else if (path === '/stock/catalogos' && req.method === 'GET') {
         res = await stockCatalogosHandler(req, env, url);
+      } else if (path === '/stock/cola' && req.method === 'GET') {
+        // Cola de importaciones (21-nov-2026): ?cola=general (por defecto) o el nombre de una playlist (corsair).
+        // Sale del mismo índice público del Stock; no expone nada que /stock/index.json no tenga ya.
+        const cola = String(url.searchParams.get('cola') || COLA_GENERAL).toLowerCase().slice(0, 40);
+        if (cola !== COLA_GENERAL && !Object.prototype.hasOwnProperty.call(COLAS_PLAYLIST, cola)) res = json({ error: 'cola-desconocida', colas: [COLA_GENERAL, ...Object.keys(COLAS_PLAYLIST)] }, { status: 400 });
+        else { const items = colaItems(await gridReadStockIndex(env), cola); res = json({ ok: true, cola, total: items.length, items }, { headers: { 'Cache-Control': 'no-store' } }); }
       } else if (path.match(/^\/stock\/[^/]+\/meta$/) && req.method === 'PATCH') {
         const id = path.split('/')[2];
         res = await stockPatchMetaHandler(req, env, ctx, id);
