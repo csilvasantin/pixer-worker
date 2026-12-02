@@ -15,6 +15,8 @@ import { authorizePaidGeneration, isPaidGeneration } from './paid-auth.mjs';
 import { admiraTubeBaseCandidates, importToStockWithFailover, tubeHealth, tubeHubHeaders, postNotAccepted } from './tube-failover.mjs';
 import { validarPedido, motivoFallo, secretoIgual, claveIdempotencia, claveRate, estadoPedido, PEDIDO_KV_TTL_S, PEDIDO_RATE_HORA } from './pedido-url.mjs';
 import { TUBE_RETRY_WINDOW_MS, TUBE_WATCH_KEY, TUBE_LINK_PREFIX, linkKeyTs, retryCandidate, retryInFlight, tubeWatchStep, tubeBaseLabel } from './tube-retry.mjs';
+import { autorizaFlota, flotaCompleta, nowPublico, screenPublica } from './flota-privada.mjs';
+const autorizaLecturaFlota = autorizaFlota(authorizePaidGeneration);
 import {
   CLIP_SECONDS,
   archiveBody,
@@ -3378,8 +3380,10 @@ async function signageScreensHandler(req, env) {
       return data;
     } catch { return null; }
   }))).filter(Boolean);
+  // #8073: sin clave de flota ni sesión, sin direcciones ni huellas del equipo (flota-privada.mjs).
+  const completa = await flotaCompleta(req, env, autorizaLecturaFlota);
   return json({
-    screens,
+    screens: completa ? screens : screens.map(screenPublica),
     online_count: screens.filter(s => s.online).length,
     total_count: screens.length,
     fetched_at: now,
@@ -3642,10 +3646,12 @@ async function signageNowGetHandler(req, env, url) {
   const observed=screen==='virtual-lab-admirito-fold'?await presenceObservation(env,screen):null;
   const fingerprint=stored?JSON.stringify([stored.__sig,stored.__deviceSig,!!stored.standby,stored.__producer]):null;
   const seen=observed&&observed.fingerprint===fingerprint&&Number.isFinite(observed.ts)?Math.max(stored.__w||0,observed.ts):stored&&stored.__w;
-  return json({ ok: true, screen, item: item || null, device: (stored && stored.device) || null,
+  const cuerpo = { ok: true, screen, item: item || null, device: (stored && stored.device) || null,
     health: (stored && stored.health) || null,
     standby: !!(stored && stored.standby), ip: (stored && stored.__ip) || null,
-    lastSeen: seen || null, producer: (stored && stored.__producer) || null });
+    lastSeen: seen || null, producer: (stored && stored.__producer) || null };
+  // #8073: la IP y las huellas del equipo, sólo con clave de flota o sesión.
+  return json((await flotaCompleta(req, env, autorizaLecturaFlota)) ? cuerpo : nowPublico(cuerpo));
 }
 
 // EMISIÓN VISIBLE — cuando /signage/now trae loc/locName (el player de canal.html
