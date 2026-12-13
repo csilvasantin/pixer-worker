@@ -23,6 +23,15 @@ export const ADMIRA_TUBE_BASES_DEFAULT = [
 export const TUBE_HEALTH_TIMEOUT_MS = 4500;
 export const TUBE_POST_TIMEOUT_MS = 10000;
 
+// Cabecera de la Guardia del Mac Mini (13-dic-2026): toda petición que entra por Tailscale
+// Funnel debe traer X-Admira-Hub o recibe 401. Sin ella el Mini contaba como «down» desde
+// el 20-nov y dejó de ser respaldo. El valor sale del secret ADMIRA_HUB_KEY; la Guardia lo
+// quita antes de reenviar al proxy, y el Mac Studio (sin Guardia) simplemente lo ignora.
+export function tubeHubHeaders(env) {
+  const k = env && typeof env.ADMIRA_HUB_KEY === 'string' ? env.ADMIRA_HUB_KEY.trim() : '';
+  return k ? { 'X-Admira-Hub': k } : {};
+}
+
 export function parseTubeBases(raw) {
   const out = [];
   const seen = new Set();
@@ -47,11 +56,11 @@ export function admiraTubeBaseCandidates(env) {
 }
 
 // 'healthy' | 'down' (respondió que no) | 'unknown' (sin respuesta: timeout, DNS, TLS)
-export async function tubeHealth(base, { fetchFn = fetch, timeoutMs = TUBE_HEALTH_TIMEOUT_MS } = {}) {
+export async function tubeHealth(base, { fetchFn = fetch, timeoutMs = TUBE_HEALTH_TIMEOUT_MS, headers = {} } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const r = await fetchFn(base + '/tube/health', { method: 'GET', signal: ctrl.signal, headers: { 'Cache-Control': 'no-store' } });
+    const r = await fetchFn(base + '/tube/health', { method: 'GET', signal: ctrl.signal, headers: { ...headers, 'Cache-Control': 'no-store' } });
     if (!r.ok) return 'down';
     let j = null;
     try { j = await r.json(); } catch { return 'healthy'; }
@@ -65,7 +74,7 @@ export function postNotAccepted(status) {
 }
 
 // Devuelve { accepted, base, jobId, status, body, ambiguous, noHealthy, error, attempts }.
-export async function importToStockWithFailover(bases, payload, { fetchFn = fetch, healthTimeoutMs = TUBE_HEALTH_TIMEOUT_MS, postTimeoutMs = TUBE_POST_TIMEOUT_MS } = {}) {
+export async function importToStockWithFailover(bases, payload, { fetchFn = fetch, healthTimeoutMs = TUBE_HEALTH_TIMEOUT_MS, postTimeoutMs = TUBE_POST_TIMEOUT_MS, headers = {} } = {}) {
   const res = { accepted: false, base: '', jobId: '', status: 0, body: '', ambiguous: false, noHealthy: false, error: '', attempts: [] };
 
   // 1) Primera base sana; el resto (no sondeadas o sin respuesta) quedan de reserva en orden.
@@ -73,7 +82,7 @@ export async function importToStockWithFailover(bases, payload, { fetchFn = fetc
   const unknown = [];
   let healthyAt = -1;
   for (let i = 0; i < bases.length; i++) {
-    const h = await tubeHealth(bases[i], { fetchFn, timeoutMs: healthTimeoutMs });
+    const h = await tubeHealth(bases[i], { fetchFn, timeoutMs: healthTimeoutMs, headers });
     res.attempts.push({ base: bases[i], step: 'health', result: h });
     if (h === 'healthy') { healthyAt = i; break; }
     if (h === 'unknown') unknown.push(bases[i]);
@@ -91,7 +100,7 @@ export async function importToStockWithFailover(bases, payload, { fetchFn = fetc
     try {
       r = await fetchFn(base + '/tube/import-to-stock', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal: ctrl.signal,
       });

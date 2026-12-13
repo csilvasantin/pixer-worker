@@ -12,7 +12,8 @@ import {recoverMedia} from './xpace-media.mjs';
 import {ttsCatalog} from './tts-catalog.mjs';
 import { gridCircuitsHandler } from './grid-circuits.mjs';
 import { authorizePaidGeneration, isPaidGeneration } from './paid-auth.mjs';
-import { admiraTubeBaseCandidates, importToStockWithFailover } from './tube-failover.mjs';
+import { admiraTubeBaseCandidates, importToStockWithFailover, tubeHealth, tubeHubHeaders, postNotAccepted } from './tube-failover.mjs';
+import { TUBE_RETRY_WINDOW_MS, TUBE_WATCH_KEY, TUBE_LINK_PREFIX, linkKeyTs, retryCandidate, retryInFlight, tubeWatchStep, tubeBaseLabel } from './tube-retry.mjs';
 import {
   CLIP_SECONDS,
   archiveBody,
@@ -4053,7 +4054,7 @@ async function monitorTubeImport(env, chatId, base, jobId, link, meta = {}, prog
     if (Date.now() - ultimoParte > 12000) { ultimoParte = Date.now(); }
     let r;
     try {
-      r = await fetch(`${base}/tube/status?id=${encodeURIComponent(jobId)}`);
+      r = await fetch(`${base}/tube/status?id=${encodeURIComponent(jobId)}`, { headers: tubeHubHeaders(env) });
     } catch (e) {
       const saved = await saveTelegramImportFailure(env, { ...meta, chatId, link, phase: 'monitor-fetch', detail: String(e) }).catch(() => null);
       const savedLine = saved ? `\nGuardado en Enlaces: <code>${escHtml(saved.id)}</code>` : '';
@@ -4262,6 +4263,136 @@ async function tgImportDedup(env, chatId, link) {
   return { handled: false, release: () => stockReleaseClaim(env, tgKey, mine) };
 }
 
+// ─── Importadores: alerta «ninguno sano» y reintento automático de Enlaces (13-dic-2026) ───
+// Cron */2. Sondea las bases con la cabecera de la Guardia; si las dos llevan 10 min sin estar
+// sanas manda UNA alerta (y «RECUPERADO» al volver), siguiendo el patrón de signageHealthMonitor.
+// Con alguna base sana, reintenta los enlaces «proxy-unavailable» de las últimas 24 h (tope de
+// intentos) y sigue los aceptados hasta publicarlos. Ver src/tube-retry.mjs.
+async function tubeExistingInStock(env, link) {
+  const srcKey = await importSourceKeyResolved(link).catch(() => null);
+  if (!srcKey) return null;
+  const owner = await stockLiveSourceOwner(env, srcKey) || await stockLiveSourceOwner(env, srcKey + ':video') || await stockLiveSourceOwner(env, srcKey + ':audio');
+  if (owner && owner.type !== 'link') return owner;
+  try {
+    const items = await gridReadStockIndex(env);
+    const hit = (items || []).find(m => m && m.id && m.type !== 'link' && STOCK_URL_IMPORT_MOTORS.includes(m.motor) && /^https?:\/\//i.test(m.prompt || '')
+      && (String(m.prompt).trim() === link || importSourceKey(m.prompt) === srcKey));
+    if (hit) { const meta = await stockMetaById(env, hit.id); if (meta && !meta.oculto && meta.type !== 'link') return meta; }
+  } catch {}
+  return null;
+}
+async function tubeSaveLinkMeta(env, meta) {
+  await env.STOCK_BUCKET.put(`stock/${meta.id}/meta.json`, JSON.stringify(meta), {
+    httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
+  });
+}
+function tubeOriginalComment(meta) {
+  const c = String((meta && meta.comment) || '').split('\n').filter(l => !/^Fallo importación:/i.test(l.trim())).join('\n').trim();
+  return c || null;
+}
+async function tubeImportersWatch(env) {
+  const bases = admiraTubeBaseCandidates(env);
+  const headers = tubeHubHeaders(env);
+  const estados = await Promise.all(bases.map(b => tubeHealth(b, { headers }).catch(() => 'unknown')));
+  const sanas = bases.filter((b, i) => estados[i] === 'healthy');
+  if (env.SIGNAGE_KV) {
+    let prev = null;
+    try { prev = await env.SIGNAGE_KV.get(TUBE_WATCH_KEY, { type: 'json' }); } catch {}
+    const { next, alert } = tubeWatchStep(prev, sanas.length > 0, Date.now());
+    const detalle = bases.map((b, i) => `• ${tubeBaseLabel(b)}: ${estados[i]}`).join('\n');
+    if (alert === 'down') {
+      const min = Math.round((Date.now() - next.downSince) / 60000);
+      await sendTelegram(env, `🚨 IMPORTADOR DE STOCK CAÍDO · ni el Mac Studio ni el Mac Mini responden sanos desde hace ${min} min.\n${escHtml(detalle)}\n\nLos enlaces que lleguen por Telegram se guardan en Enlaces y se reintentarán solos cuando vuelva uno.`);
+    } else if (alert === 'up') {
+      await sendTelegram(env, `✅ RECUPERADO · importador de Stock de vuelta (${escHtml(sanas.map(tubeBaseLabel).join(', '))}).\n${escHtml(detalle)}`);
+    }
+    // Sólo se escribe en KV cuando cambia el estado: el presupuesto diario de escrituras es corto.
+    const norm = (o) => JSON.stringify({ downSince: Number(o && o.downSince) || 0, alerted: !!(o && o.alerted) });
+    if (prev === null || norm(prev) !== norm(next)) {
+      try { await env.SIGNAGE_KV.put(TUBE_WATCH_KEY, JSON.stringify(next), { expirationTtl: 60 * 60 * 24 * 30 }); } catch {}
+    }
+  }
+  await tubeRetryEnlaces(env, sanas, headers).catch(e => console.warn('[tube-retry] ' + String(e).slice(0, 200)));
+}
+async function tubeRetryEnlaces(env, sanas, headers) {
+  if (!env.STOCK_BUCKET) return;
+  const now = Date.now();
+  const keys = [];
+  let cursor;
+  do {
+    const r = await env.STOCK_BUCKET.list({ prefix: TUBE_LINK_PREFIX, limit: 1000, cursor });
+    for (const o of r.objects || []) if (/\/meta\.json$/.test(o.key)) keys.push(o.key);
+    cursor = r.truncated ? r.cursor : undefined;
+  } while (cursor);
+  const recientes = keys.filter(k => { const ts = linkKeyTs(k); return ts && now - ts <= TUBE_RETRY_WINDOW_MS + 60 * 60 * 1000; }).sort().slice(-20);
+  let lanzados = 0;
+  for (const key of recientes) {
+    let meta = null;
+    try { const obj = await env.STOCK_BUCKET.get(key); meta = obj ? await obj.json() : null; } catch {}
+    if (!meta) continue;
+    const link = String(meta.url || meta.prompt || '').trim();
+    if (retryInFlight(meta)) {
+      let j = null, status = 0;
+      try {
+        const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 8000);
+        const r = await fetch(`${meta.retryBase}/tube/status?id=${encodeURIComponent(meta.retryJobId)}`, { headers, signal: ctrl.signal });
+        clearTimeout(t); status = r.status; j = await r.json().catch(() => null);
+      } catch {}
+      const chat = await tgChatDeAvisos(env, meta.chatId);
+      if (j && j.state === 'published') {
+        meta.state = 'reintentado'; meta.phase = 'auto-retry-published'; meta.assetId = j.assetId || null; meta.retriedAt = new Date().toISOString();
+        await tubeSaveLinkMeta(env, meta);
+        const peso = j.size ? ` · ${(j.size / (1024 * 1024)).toFixed(1)} MB` : '';
+        const titulo = j.title ? `\n<b>${escHtml(String(j.title).slice(0, 120))}</b>` : '';
+        const ficha = j.assetUrl ? `\n<a href="${escHtml(j.assetUrl)}">Verlo en Stock</a>` : '';
+        if (chat) await tgSend(env, chat, `✅ <b>Publicado en Stock</b>${peso} (reintento automático de Enlaces).${titulo}\n<code>${escHtml(link)}</code>${ficha}`);
+      } else if (j && (j.state === 'error' || j.state === 'failed')) {
+        meta.state = 'failed'; meta.phase = 'job-error'; meta.detail = String(j.error || j.detail || 'yt-dlp failed').slice(0, 1200);
+        await tubeSaveLinkMeta(env, meta);
+        if (chat) await tgSend(env, chat, `⚠️ El reintento automático de un enlace de Enlaces falló (${escHtml(meta.detail.slice(0, 160))}).\n<code>${escHtml(link)}</code>`);
+      } else if (status === 404 && now - (Date.parse(meta.lastAutoRetryAt || '') || now) > 35 * 60 * 1000) {
+        // El proxy perdió el trabajo (reinicio): no se sabe si llegó a publicar → no se reintenta más.
+        meta.state = 'failed'; meta.phase = 'proxy-ambiguous'; meta.detail = 'reintento automático: el importador perdió el trabajo';
+        await tubeSaveLinkMeta(env, meta);
+      }
+      continue;
+    }
+    if (!sanas.length || lanzados >= 3 || !retryCandidate(meta, now)) continue;
+    const existing = await tubeExistingInStock(env, link);
+    if (existing) {
+      meta.state = 'resuelto'; meta.phase = 'ya-en-stock'; meta.resolvedBy = existing.id; meta.retriedAt = new Date().toISOString();
+      await tubeSaveLinkMeta(env, meta);
+      continue;
+    }
+    const srcKey = await importSourceKeyResolved(link).catch(() => null);
+    const tgKey = srcKey ? await stockClaimKey('tg', srcKey) : null;
+    const mine = `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (tgKey) {
+      const c = await stockTryClaim(env, tgKey, { id: mine, at: new Date().toISOString(), kind: 'tg', key: srcKey }, { staleMs: TG_IMPORT_CLAIM_STALE_MS });
+      if (!c.won) continue;   // ya se está importando por Telegram
+    }
+    lanzados++;
+    try {
+      meta.autoRetries = (Number(meta.autoRetries) || 0) + 1;
+      meta.lastAutoRetryAt = new Date().toISOString();
+      const imp = await importToStockWithFailover(sanas, { url: link, format: meta.format === 'audio' ? 'audio' : 'video', comment: tubeOriginalComment(meta) }, { headers });
+      console.log(`[tube-retry] ${meta.id} intento=${meta.autoRetries} accepted=${imp.accepted} base=${tubeBaseLabel(imp.base)} ambiguous=${imp.ambiguous} noHealthy=${imp.noHealthy}`);
+      if (imp.accepted && imp.jobId) {
+        meta.state = 'reintentando'; meta.phase = 'auto-retry'; meta.retryJobId = imp.jobId; meta.retryBase = imp.base;
+      } else if (imp.accepted) {
+        meta.state = 'reintentado'; meta.phase = 'auto-retry-accepted';
+      } else if (imp.ambiguous) {
+        meta.state = 'failed'; meta.phase = 'proxy-ambiguous'; meta.detail = `reintento automático sin respuesta de ${tubeBaseLabel(imp.base)}`;
+      } else if (!imp.noHealthy && imp.status && !postNotAccepted(imp.status)) {
+        meta.state = 'failed'; meta.phase = 'proxy-rejected'; meta.detail = `${imp.status} ${String(imp.body || '').slice(0, 300)}`;
+      }
+      await tubeSaveLinkMeta(env, meta);
+    } finally {
+      if (tgKey) await stockReleaseClaim(env, tgKey, mine);
+    }
+  }
+}
+
 // #capsula / #formato desde Telegram (Carlos, OK 31-oct-2026): tras publicar (o si ya estaba
 // en Stock) se encola la cápsula auto-aprobada y se avisa cuando /capsula/url/estado la publica.
 // Llama a los handlers internos con un Origin propio (no hay salto de red). Depende de Jobs para
@@ -4464,7 +4595,7 @@ async function telegramWebhookHandler(req, env, ctx) {
       const bases = admiraTubeBaseCandidates(env);
       // Health previo (4,5 s) → POST solo a la primera base sana; failover únicamente tras un «no aceptado»
       // explícito (5xx/404/408/429). Si el POST se queda sin respuesta NO se reintenta en otra base (ver tube-failover.mjs).
-      const imp = await importToStockWithFailover(bases, { url: link, format: fmt, comment });
+      const imp = await importToStockWithFailover(bases, { url: link, format: fmt, comment }, { headers: tubeHubHeaders(env) });
       const lastStatus = imp.status;
       const lastBody = imp.body;
       const lastBase = imp.base;
@@ -8634,6 +8765,7 @@ export default {
       ctx.waitUntil(tgEntregarPendientes(env));
       ctx.waitUntil(agoraActivityMonitor(env));
       ctx.waitUntil(signageHealthMonitor(env));
+      ctx.waitUntil(tubeImportersWatch(env).catch(e => console.warn('tube-importers-watch-failed ' + String(e).slice(0, 160))));
     } else {
       ctx.waitUntil(rebuildAndSyncTaggedStock(env));
       ctx.waitUntil(maybeDailyReport(env));
