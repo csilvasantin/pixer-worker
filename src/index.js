@@ -15,6 +15,7 @@ import { authorizePaidGeneration, isPaidGeneration } from './paid-auth.mjs';
 import { autorizaFlota, flotaCompleta, nowPublico, screenPublica } from './flota-privada.mjs';
 const autorizaLecturaFlota = autorizaFlota(authorizePaidGeneration);
 import { admiraTubeBaseCandidates, importToStockWithFailover, tubeHealth, tubeHubHeaders, postNotAccepted } from './tube-failover.mjs';
+import { validarPedido, secretoIgual, claveIdempotencia, claveRate, estadoPedido, PEDIDO_KV_TTL_S, PEDIDO_RATE_HORA } from './pedido-url.mjs';
 import { TUBE_RETRY_WINDOW_MS, TUBE_WATCH_KEY, TUBE_LINK_PREFIX, linkKeyTs, retryCandidate, retryInFlight, tubeWatchStep, tubeBaseLabel } from './tube-retry.mjs';
 import {
   CLIP_SECONDS,
@@ -311,6 +312,7 @@ const NOTIFY_SKIP_EXACT = new Set([
   '/lead',          // notificado dentro del handler con los datos del contacto
   '/telegram/webhook', // webhook entrante de Telegram (import por URL) — responde él mismo
   '/telegram/setup',
+  '/stock/pedido',   // pedidos de ICQGram (POST + sondeo GET de estado) — ICQGram enseña el estado; no spamear Telegram
   // (los prefijos /stock/track/ y /stock/asset/ van en NOTIFY_SKIP_PREFIX abajo)
   '/veo/download',
 ]);
@@ -4346,7 +4348,8 @@ async function tubeRetryEnlaces(env, sanas, headers) {
         const r = await fetch(`${meta.retryBase}/tube/status?id=${encodeURIComponent(meta.retryJobId)}`, { headers, signal: ctrl.signal });
         clearTimeout(t); status = r.status; j = await r.json().catch(() => null);
       } catch {}
-      const chat = await tgChatDeAvisos(env, meta.chatId);
+      // Los pedidos de ICQGram no escriben en Telegram: el aviso de publicación ya lo da /stock/publish y el estado lo lee ICQGram.
+      const chat = meta.source === 'icqgram' ? null : await tgChatDeAvisos(env, meta.chatId);
       if (j && j.state === 'published') {
         meta.state = 'reintentado'; meta.phase = 'auto-retry-published'; meta.assetId = j.assetId || null; meta.retriedAt = new Date().toISOString();
         await tubeSaveLinkMeta(env, meta);
@@ -4366,39 +4369,145 @@ async function tubeRetryEnlaces(env, sanas, headers) {
       continue;
     }
     if (!sanas.length || lanzados >= 3 || !retryCandidate(meta, now)) continue;
-    const existing = await tubeExistingInStock(env, link);
-    if (existing) {
-      meta.state = 'resuelto'; meta.phase = 'ya-en-stock'; meta.resolvedBy = existing.id; meta.retriedAt = new Date().toISOString();
-      await tubeSaveLinkMeta(env, meta);
-      continue;
-    }
-    const srcKey = await importSourceKeyResolved(link).catch(() => null);
-    const tgKey = srcKey ? await stockClaimKey('tg', srcKey) : null;
-    const mine = `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    if (tgKey) {
-      const c = await stockTryClaim(env, tgKey, { id: mine, at: new Date().toISOString(), kind: 'tg', key: srcKey }, { staleMs: TG_IMPORT_CLAIM_STALE_MS });
-      if (!c.won) continue;   // ya se está importando por Telegram
-    }
-    lanzados++;
-    try {
-      meta.autoRetries = (Number(meta.autoRetries) || 0) + 1;
-      meta.lastAutoRetryAt = new Date().toISOString();
-      const imp = await importToStockWithFailover(sanas, { url: link, format: meta.format === 'audio' ? 'audio' : 'video', comment: tubeOriginalComment(meta) }, { headers });
-      console.log(`[tube-retry] ${meta.id} intento=${meta.autoRetries} accepted=${imp.accepted} base=${tubeBaseLabel(imp.base)} ambiguous=${imp.ambiguous} noHealthy=${imp.noHealthy}`);
-      if (imp.accepted && imp.jobId) {
-        meta.state = 'reintentando'; meta.phase = 'auto-retry'; meta.retryJobId = imp.jobId; meta.retryBase = imp.base;
-      } else if (imp.accepted) {
-        meta.state = 'reintentado'; meta.phase = 'auto-retry-accepted';
-      } else if (imp.ambiguous) {
-        meta.state = 'failed'; meta.phase = 'proxy-ambiguous'; meta.detail = `reintento automático sin respuesta de ${tubeBaseLabel(imp.base)}`;
-      } else if (!imp.noHealthy && imp.status && !postNotAccepted(imp.status)) {
-        meta.state = 'failed'; meta.phase = 'proxy-rejected'; meta.detail = `${imp.status} ${String(imp.body || '').slice(0, 300)}`;
-      }
-      await tubeSaveLinkMeta(env, meta);
-    } finally {
-      if (tgKey) await stockReleaseClaim(env, tgKey, mine);
-    }
+    if (await tubeLanzarEnlace(env, meta, sanas, headers)) lanzados++;
   }
+}
+
+// Lanza UN registro de Enlaces contra los importadores sanos (reintento de Telegram o pedido de ICQGram).
+// Devuelve true si llegó a enviarse al importador. Misma reserva «tg» que Telegram: nunca dos descargas a la vez.
+async function tubeLanzarEnlace(env, meta, sanas, headers) {
+  const link = String(meta.url || meta.prompt || '').trim();
+  const existing = await tubeExistingInStock(env, link);
+  if (existing) {
+    meta.state = 'resuelto'; meta.phase = 'ya-en-stock'; meta.resolvedBy = existing.id; meta.retriedAt = new Date().toISOString();
+    await tubeSaveLinkMeta(env, meta);
+    return false;
+  }
+  const srcKey = await importSourceKeyResolved(link).catch(() => null);
+  const tgKey = srcKey ? await stockClaimKey('tg', srcKey) : null;
+  const mine = `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  if (tgKey) {
+    const c = await stockTryClaim(env, tgKey, { id: mine, at: new Date().toISOString(), kind: 'tg', key: srcKey }, { staleMs: TG_IMPORT_CLAIM_STALE_MS });
+    if (!c.won) return false;   // ya se está importando por Telegram
+  }
+  try {
+    meta.autoRetries = (Number(meta.autoRetries) || 0) + 1;
+    meta.lastAutoRetryAt = new Date().toISOString();
+    const imp = await importToStockWithFailover(sanas, { url: link, format: meta.format === 'audio' ? 'audio' : 'video', comment: tubeOriginalComment(meta) }, { headers });
+    console.log(`[tube-retry] ${meta.id} intento=${meta.autoRetries} accepted=${imp.accepted} base=${tubeBaseLabel(imp.base)} ambiguous=${imp.ambiguous} noHealthy=${imp.noHealthy}`);
+    if (imp.accepted && imp.jobId) {
+      meta.state = 'reintentando'; meta.phase = 'auto-retry'; meta.retryJobId = imp.jobId; meta.retryBase = imp.base;
+    } else if (imp.accepted) {
+      meta.state = 'reintentado'; meta.phase = 'auto-retry-accepted';
+    } else if (imp.ambiguous) {
+      meta.state = 'failed'; meta.phase = 'proxy-ambiguous'; meta.detail = `reintento automático sin respuesta de ${tubeBaseLabel(imp.base)}`;
+    } else if (!imp.noHealthy && imp.status && !postNotAccepted(imp.status)) {
+      meta.state = 'failed'; meta.phase = 'proxy-rejected'; meta.detail = `${imp.status} ${String(imp.body || '').slice(0, 300)}`;
+    }
+    await tubeSaveLinkMeta(env, meta);
+    return true;
+  } finally {
+    if (tgKey) await stockReleaseClaim(env, tgKey, mine);
+  }
+}
+
+// ─── Pedidos de contenido por URL desde ICQGram (13-dic-2026) ───────────────────────────────
+// POST /stock/pedido   (X-Admira-Pedido = secret PEDIDO_URL_KEY; sólo lo llama la Pages Function de admira.live)
+//   { origen:'icqgram', msgId, url|texto, comentario?, pedidoPor:{ email, nombre } }
+//   → 202 { ok, estado:'en-cola'|'descargando'|'publicado'|'ya-en-stock', id }
+// GET  /stock/pedido?id=…   → estado del pedido (mismo secret).
+// Reutiliza el pipeline de Telegram: deja un registro en Enlaces (visible en Stock con quién lo pidió), lo
+// lanza YA contra el primer importador sano y, si no hay ninguno, el cron */2 de tubeImportersWatch lo reintenta
+// (24 h, 5 intentos). Imágenes directas: /stock/publish como en Telegram. Idempotente por origen+msgId.
+async function pedidoAutorizado(req, env) {
+  return secretoIgual(req.headers.get('X-Admira-Pedido') || '', env.PEDIDO_URL_KEY || '');
+}
+async function pedidoAssetInfo(env, id) {
+  if (!id) return {};
+  const m = await stockMetaById(env, id).catch(() => null);
+  return m ? { assetId: m.id, num: m.num || null, titulo: m.title ? String(m.title).slice(0, 120) : null, tipo: m.type || null } : { assetId: id };
+}
+export async function pedidoUrlHandler(req, env, ctx) {
+  if (!env.PEDIDO_URL_KEY) return json({ ok: false, error: 'pedido-no-configurado' }, { status: 503 });
+  if (!(await pedidoAutorizado(req, env))) return json({ ok: false, error: 'unauthorized' }, { status: 401 });
+  if (!env.STOCK_BUCKET || !env.SIGNAGE_KV) return json({ ok: false, error: 'sin-almacen' }, { status: 503 });
+  const body = await req.json().catch(() => null);
+  const v = validarPedido(body);
+  if (!v.ok) return json({ ok: false, error: v.error }, { status: 400 });
+  const p = v.pedido;
+  const kIdem = claveIdempotencia(p.origen, p.msgId);
+  const previo = await env.SIGNAGE_KV.get(kIdem, { type: 'json' }).catch(() => null);
+  if (previo && previo.id) {
+    const meta = await stockMetaById(env, previo.id).catch(() => null);
+    const e = estadoPedido(meta);
+    const asset = e.assetId || (meta && meta.type !== 'link' ? meta.id : null);
+    return json({ ok: true, repetido: true, ...e, id: previo.id, ...(await pedidoAssetInfo(env, asset)) });
+  }
+  const kRate = claveRate();
+  const n = Number(await env.SIGNAGE_KV.get(kRate).catch(() => 0)) || 0;
+  if (n >= PEDIDO_RATE_HORA) return json({ ok: false, error: 'demasiados-pedidos' }, { status: 429 });
+  await env.SIGNAGE_KV.put(kRate, String(n + 1), { expirationTtl: 2 * 3600 }).catch(() => {});
+  const recordar = (id) => env.SIGNAGE_KV.put(kIdem, JSON.stringify({ id, at: new Date().toISOString() }), { expirationTtl: PEDIDO_KV_TTL_S }).catch(() => {});
+
+  const existing = await tubeExistingInStock(env, p.url).catch(() => null);
+  if (existing) {
+    await recordar(existing.id);
+    return json({ ok: true, estado: 'ya-en-stock', id: existing.id, ...(await pedidoAssetInfo(env, existing.id)) });
+  }
+  let host = '';
+  try { host = new URL(p.url).hostname; } catch {}
+
+  if (p.imagen) {
+    const pubReq = new Request(new URL('/stock/publish', req.url).toString(), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'image', motor: 'Telegram Import', sourceUrl: p.url, prompt: p.url, comment: p.comentario, title: (p.comentario.split('\n')[0] || host).slice(0, 80) }),
+    });
+    const pr = await stockPublishHandler(pubReq, env, ctx);
+    const pj = await pr.clone().json().catch(() => ({}));
+    if (pr.ok && pj && pj.id) {
+      await recordar(pj.id);
+      return json({ ok: true, estado: 'publicado', id: pj.id, ...(await pedidoAssetInfo(env, pj.id)) });
+    }
+    // Si la imagen no se pudo bajar, sigue como un enlace normal (el importador lo intentará).
+  }
+
+  const ts = Date.now();
+  const id = `link-${ts}-${Math.random().toString(36).slice(2, 8)}`;
+  const meta = {
+    id, type: 'link', motor: 'Telegram Import', prompt: p.url,
+    title: host ? `Pedido · ${host.slice(0, 120)}` : 'Pedido',
+    comment: p.comentario, tags: ['enlace', 'pendiente', 'pedido', 'icqgram'],
+    quality: 'good', audience: 'all', category: 'enlace', costEst: 'no importado',
+    mime: 'text/uri-list', ext: 'url', size: 0,
+    thumbnail: thumbnailForImportLink(p.url, p.formato), url: p.url,
+    createdAt: new Date(ts).toISOString(), source: p.origen,
+    state: 'pendiente', phase: 'pedido', format: p.formato, host: host || null, detail: null, chatId: null,
+    pedidoPor: { nombre: p.nombre, email: p.email || null }, pedidoMsgId: p.msgId,
+  };
+  await tubeSaveLinkMeta(env, meta);
+  await recordar(id);
+  ctx.waitUntil((async () => {
+    try {
+      const headers = tubeHubHeaders(env);
+      const bases = admiraTubeBaseCandidates(env);
+      const estados = await Promise.all(bases.map(b => tubeHealth(b, { headers }).catch(() => 'unknown')));
+      const sanas = bases.filter((b, i) => estados[i] === 'healthy');
+      if (sanas.length) await tubeLanzarEnlace(env, meta, sanas, headers);
+    } catch (e) { console.warn('[pedido-url] ' + String(e).slice(0, 200)); }
+    await rebuildStockIndex(env).catch(() => {});
+  })());
+  return json({ ok: true, estado: 'en-cola', id }, { status: 202 });
+}
+export async function pedidoUrlEstadoHandler(req, env, url) {
+  if (!env.PEDIDO_URL_KEY) return json({ ok: false, error: 'pedido-no-configurado' }, { status: 503 });
+  if (!(await pedidoAutorizado(req, env))) return json({ ok: false, error: 'unauthorized' }, { status: 401 });
+  const id = String(url.searchParams.get('id') || '');
+  if (!/^(link-\d{12,14}-[a-z0-9]{1,12}|\d{10,16}-[a-z0-9]{1,12})$/.test(id)) return json({ ok: false, error: 'id-invalido' }, { status: 400 });
+  const meta = await stockMetaById(env, id).catch(() => null);
+  if (!meta) return json({ ok: false, error: 'no-encontrado' }, { status: 404 });
+  const e = estadoPedido(meta);
+  const asset = e.assetId || (meta.type !== 'link' ? meta.id : null);
+  return json({ ok: true, ...e, id, ...(await pedidoAssetInfo(env, asset)) }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
 // #capsula / #formato desde Telegram (Carlos, OK 31-oct-2026): tras publicar (o si ya estaba
@@ -9092,6 +9201,10 @@ export default {
         res = await telegramSetupHandler(req, env, url);
       } else if (path === '/stock/publish' && req.method === 'POST') {
         res = await stockPublishHandler(req, env, ctx);
+      } else if (path === '/stock/pedido' && req.method === 'POST') {
+        res = await pedidoUrlHandler(req, env, ctx);
+      } else if (path === '/stock/pedido' && req.method === 'GET') {
+        res = await pedidoUrlEstadoHandler(req, env, url);
       // Subida por partes, para lo que no cabe en un cuerpo de 100 MB.
       } else if (path === '/stock/upload/init' && req.method === 'POST') {
         res = await stockUploadInitHandler(req, env);
