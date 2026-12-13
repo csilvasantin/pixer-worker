@@ -22,8 +22,10 @@ export function linkKeyTs(key) {
 // importador dijo «no» de forma explícita, así que no hay riesgo de doble importación. Los
 // «proxy-ambiguous» (pudo aceptarse) y los «job-error» (yt-dlp falló) NUNCA.
 export function retryCandidate(meta, now = Date.now(), { max = TUBE_RETRY_MAX, windowMs = TUBE_RETRY_WINDOW_MS, gapMs = TUBE_RETRY_MIN_GAP_MS } = {}) {
-  if (!meta || meta.type !== 'link' || meta.state !== 'failed') return false;
-  if (meta.phase !== 'proxy-unavailable') return false;
+  if (!meta || meta.type !== 'link') return false;
+  // Pedido de ICQGram (13-dic-2026): nace «pendiente» y se lanza igual que un «proxy-unavailable».
+  const pedido = meta.state === 'pendiente' && meta.phase === 'pedido';
+  if (!pedido && (meta.state !== 'failed' || meta.phase !== 'proxy-unavailable')) return false;
   if (!/^https?:\/\//i.test(String(meta.url || meta.prompt || ''))) return false;
   const created = Date.parse(meta.createdAt || '') || 0;
   if (!created || now - created > windowMs) return false;
