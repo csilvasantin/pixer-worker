@@ -15,7 +15,7 @@ import { authorizePaidGeneration, isPaidGeneration } from './paid-auth.mjs';
 import { autorizaFlota, flotaCompleta, nowPublico, screenPublica } from './flota-privada.mjs';
 const autorizaLecturaFlota = autorizaFlota(authorizePaidGeneration);
 import { admiraTubeBaseCandidates, importToStockWithFailover, tubeHealth, tubeHubHeaders, postNotAccepted } from './tube-failover.mjs';
-import { validarPedido, secretoIgual, claveIdempotencia, claveRate, estadoPedido, PEDIDO_KV_TTL_S, PEDIDO_RATE_HORA } from './pedido-url.mjs';
+import { validarPedido, motivoFallo, secretoIgual, claveIdempotencia, claveRate, estadoPedido, PEDIDO_KV_TTL_S, PEDIDO_RATE_HORA } from './pedido-url.mjs';
 import { TUBE_RETRY_WINDOW_MS, TUBE_WATCH_KEY, TUBE_LINK_PREFIX, linkKeyTs, retryCandidate, retryInFlight, tubeWatchStep, tubeBaseLabel } from './tube-retry.mjs';
 import {
   CLIP_SECONDS,
@@ -4419,6 +4419,58 @@ async function tubeLanzarEnlace(env, meta, sanas, headers) {
 // Reutiliza el pipeline de Telegram: deja un registro en Enlaces (visible en Stock con quién lo pidió), lo
 // lanza YA contra el primer importador sano y, si no hay ninguno, el cron */2 de tubeImportersWatch lo reintenta
 // (24 h, 5 intentos). Imágenes directas: /stock/publish como en Telegram. Idempotente por origen+msgId.
+// Cierra los pedidos de ICQGram (registros link- con source 'icqgram') cuya URL es la que se acaba de publicar.
+async function pedidoCerrarPorPublicacion(env, { id, urls }) {
+  if (!id || !env.STOCK_BUCKET) return 0;
+  const links = [...new Set((urls || []).map(v => String(v || '').trim()).filter(v => /^https?:\/\//i.test(v)))];
+  if (!links.length) return 0;
+  const claves = new Set();
+  for (const l of links) { const k = await importSourceKeyResolved(l).catch(() => null); if (k) claves.add(k); }
+  const desde = Date.now() - TUBE_RETRY_WINDOW_MS - 60 * 60 * 1000;
+  const keys = [];
+  let cursor;
+  do {
+    const r = await env.STOCK_BUCKET.list({ prefix: TUBE_LINK_PREFIX, limit: 1000, cursor });
+    for (const o of r.objects || []) if (/\/meta\.json$/.test(o.key) && linkKeyTs(o.key) >= desde) keys.push(o.key);
+    cursor = r.truncated ? r.cursor : undefined;
+  } while (cursor);
+  let cerrados = 0;
+  for (const key of keys) {
+    let meta = null;
+    try { const obj = await env.STOCK_BUCKET.get(key); meta = obj ? await obj.json() : null; } catch {}
+    if (!meta || meta.source !== 'icqgram' || meta.type !== 'link') continue;
+    if (['reintentado', 'resuelto'].includes(meta.state)) continue;
+    const link = String(meta.url || meta.prompt || '').trim();
+    let casa = links.includes(link);
+    if (!casa) { const k = await importSourceKeyResolved(link).catch(() => null); casa = !!(k && claves.has(k)); }
+    if (!casa) continue;
+    meta.state = 'reintentado'; meta.phase = 'publicado-al-publicar'; meta.assetId = id; meta.retriedAt = new Date().toISOString();
+    await tubeSaveLinkMeta(env, meta);
+    cerrados++;
+  }
+  if (cerrados) await rebuildStockIndex(env).catch(() => {});
+  return cerrados;
+}
+
+// Al consultar el estado: si el pedido sigue «descargando», se pregunta YA al importador (sin esperar al cron).
+async function pedidoRefrescarEnVuelo(env, meta) {
+  if (!retryInFlight(meta)) return meta;
+  let j = null, status = 0;
+  try {
+    const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), 6000);
+    const r = await fetch(meta.retryBase + '/tube/status?id=' + encodeURIComponent(meta.retryJobId), { headers: tubeHubHeaders(env), signal: ctrl.signal });
+    clearTimeout(t); status = r.status; j = await r.json().catch(() => null);
+  } catch {}
+  if (j && j.state === 'published') {
+    meta.state = 'reintentado'; meta.phase = 'auto-retry-published'; meta.assetId = j.assetId || null; meta.retriedAt = new Date().toISOString();
+    await tubeSaveLinkMeta(env, meta);
+  } else if (j && (j.state === 'error' || j.state === 'failed')) {
+    meta.state = 'failed'; meta.phase = 'job-error'; meta.detail = String(j.error || j.detail || 'yt-dlp failed').slice(0, 1200);
+    await tubeSaveLinkMeta(env, meta);
+  }
+  return meta;
+}
+
 async function pedidoAutorizado(req, env) {
   return secretoIgual(req.headers.get('X-Admira-Pedido') || '', env.PEDIDO_URL_KEY || '');
 }
@@ -4503,9 +4555,11 @@ export async function pedidoUrlEstadoHandler(req, env, url) {
   if (!(await pedidoAutorizado(req, env))) return json({ ok: false, error: 'unauthorized' }, { status: 401 });
   const id = String(url.searchParams.get('id') || '');
   if (!/^(link-\d{12,14}-[a-z0-9]{1,12}|\d{10,16}-[a-z0-9]{1,12})$/.test(id)) return json({ ok: false, error: 'id-invalido' }, { status: 400 });
-  const meta = await stockMetaById(env, id).catch(() => null);
+  let meta = await stockMetaById(env, id).catch(() => null);
   if (!meta) return json({ ok: false, error: 'no-encontrado' }, { status: 404 });
+  if (meta.source === 'icqgram') meta = await pedidoRefrescarEnVuelo(env, meta).catch(() => meta);
   const e = estadoPedido(meta);
+  if (e.estado === 'fallido') Object.assign(e, motivoFallo(meta));
   const asset = e.assetId || (meta.type !== 'link' ? meta.id : null);
   return json({ ok: true, ...e, id, ...(await pedidoAssetInfo(env, asset)) }, { headers: { 'Cache-Control': 'no-store' } });
 }
@@ -6294,6 +6348,10 @@ export async function stockPublishHandler(req, env, ctx) {
     // Lo que ya existía queda apuntado también por su origen: la próxima vez que
     // llegue el mismo enlace se responde «ya existe» sin descargar.
     if (srcKey && ownerId) ctx.waitUntil((async () => stockTryClaim(env, await stockClaimKey('src', srcKey), { id: ownerId, at: new Date().toISOString(), kind: 'src', key: srcKey }, { aliveOf: srcClaimAlive(env) }))().catch(() => {}));
+
+  // Pedidos de ICQGram (Carlos, 13-12-2026 14:31): en cuanto el contenido entra en Stock se cierra su registro
+  // de pedido, sin esperar al cron de 2 min (que sigue de red de seguridad). No retrasa la respuesta.
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(pedidoCerrarPorPublicacion(env, { id: ownerId, urls: [prompt, sourceUrl] }).catch(e => console.warn('[pedido-url] cierre: ' + String(e).slice(0, 160))));
     // Un duplicado no se copia: si venía de una subida por partes, su fichero de
     // `uploads/` sobra (la dedup temprana responde antes de llegar a borrarlo).
     if (r2Staged) ctx.waitUntil(env.STOCK_BUCKET.delete(r2Staged).catch(() => {}));
@@ -6666,6 +6724,10 @@ export async function stockPublishHandler(req, env, ctx) {
     stockRememberRecent(env, recentInput, id),
   ]);
 
+
+  // Pedidos de ICQGram (Carlos, 13-12-2026 14:31): en cuanto el contenido entra en Stock se cierra su registro
+  // de pedido, sin esperar al cron de 2 min (que sigue de red de seguridad). No retrasa la respuesta.
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(pedidoCerrarPorPublicacion(env, { id: id, urls: [prompt, sourceUrl] }).catch(e => console.warn('[pedido-url] cierre: ' + String(e).slice(0, 160))));
   // Confirmar el archivo no basta: el player descubre las piezas en este índice. La escritura
   // incremental se espera y no recorre el bucket (un rebuild completo supera el waitUntil).
   const indexed = await persistPublishedStockIndex(env, meta, ctx);
