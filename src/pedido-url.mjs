@@ -115,3 +115,18 @@ export function estadoPedido(meta) {
   if (meta.state === 'failed') return { ...base, estado: meta.phase === 'proxy-unavailable' ? 'en-cola' : 'fallido', detalle: String(meta.detail || '').slice(0, 200) };
   return { ...base, estado: 'en-cola' };
 }
+
+const ADMITIDAS = 'YouTube, Vimeo, X, TikTok, Instagram, LinkedIn, Suno o Telegram';
+/** Motivo legible de un pedido fallido (Carlos, 13-12-2026 14:31): código + aviso en español para el hilo. */
+export function motivoFallo(meta) {
+  const d = [meta && meta.detail, meta && meta.phase].map(v => String(v || '')).join(' ');
+  if (/host not allowed|host-not-allowed|allowed/i.test(d)) return { motivo: 'host-no-admitido', mensaje: 'Esa web no está admitida. Prueba con ' + ADMITIDAS + '.' };
+  if (/url-no-publica|private address|dirección privada/i.test(d)) return { motivo: 'url-no-publica', mensaje: 'Esa dirección no es una web pública: no se puede descargar.' };
+  if (/private video|login required|sign in|members-only|age|restricted|video unavailable|not available|removed|does not exist|404/i.test(d) && !/proxy status 404/i.test(d)) return { motivo: 'no-disponible', mensaje: 'El contenido no está disponible: puede ser privado, estar borrado o pedir iniciar sesión.' };
+  if (/too large|demasiado grande|413|filesize/i.test(d)) return { motivo: 'demasiado-grande', mensaje: 'El archivo es demasiado grande para descargarlo.' };
+  if (/unsupported url/i.test(d)) return { motivo: 'url-no-admitida', mensaje: 'Ese enlace no se puede descargar. Prueba con ' + ADMITIDAS + '.' };
+  if (/proxy-unavailable|no healthy|ningún importador/i.test(d)) return { motivo: 'importador-no-disponible', mensaje: 'El importador no está disponible ahora mismo. Vuelve a pedirlo en unos minutos.' };
+  if (/proxy-ambiguous|perdió el trabajo|sin respuesta/i.test(d)) return { motivo: 'sin-confirmar', mensaje: 'No pude confirmar la descarga. Mira en Stock antes de volver a pedirlo, para no duplicarlo.' };
+  if (/proxy-rejected/i.test(d)) return { motivo: 'rechazado', mensaje: 'El importador rechazó el enlace. Revisa que sea público y de una web admitida.' };
+  return { motivo: 'fallo-descarga', mensaje: 'No se pudo descargar el contenido. Queda en Enlaces de Stock para revisarlo.' };
+}
