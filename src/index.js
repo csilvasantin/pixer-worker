@@ -51,7 +51,7 @@ import {
   isShortenerHost,
 } from './stock-dedup.mjs';
 import {
-  STOCK_TAGS_MAX,
+  STOCK_TAGS_MAX, STOCK_TAGS_EDIT_MAX,
   applyCatalogoTags,
   applyMetaPatch,
   buildCatalogos,
@@ -7259,7 +7259,7 @@ async function stockEditTagsHandler(req, env, ctx, id) {
   // Misma forma que al publicar: canónica y con el mismo largo máximo (antes se descartaban en silencio las de más
   // de 30 caracteres, justo las que nombran un centro o una pantalla).
   const cleaned = [...new Set(body.tags.map(canonTag).filter(Boolean))]
-    .slice(0, 12); // hasta 12 etiquetas (auto ~4 + metatags propias para agrupar)
+    .slice(0, STOCK_TAGS_EDIT_MAX); // hasta 22 etiquetas (Carlos, 14-dic-2026: el tope de 12 se quedaba corto con los idiomas y #entreno<Consejero>)
 
   const metaKey = `stock/${id}/meta.json`;
   const obj = await env.STOCK_BUCKET.get(metaKey);

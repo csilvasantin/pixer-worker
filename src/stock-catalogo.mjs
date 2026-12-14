@@ -17,7 +17,9 @@
 
 import { sanitizeValidacion } from './stock-poster.mjs';
 
-export const STOCK_TAGS_MAX = 10;
+export const STOCK_TAGS_MAX = 22; // 10 → 22 (Carlos, 14-dic-2026)
+// Tope al EDITAR etiquetas (POST /stock/:id/tags): 12 → 22 el mismo día.
+export const STOCK_TAGS_EDIT_MAX = 22;
 // 30 → 80 (Carlos, 7-oct-2026): un hashtag de destino es el nombre único de un centro o de una pantalla
 // (#starbucks_paseodegracia_103_pantalla1 = 37 caracteres) y a 30 se cortaba, con dos pantallas en el mismo tag.
 export const STOCK_TAG_MAX_LEN = 80;
