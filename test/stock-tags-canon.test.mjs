@@ -73,5 +73,5 @@ test('los hashtags escritos en el comentario, el título o el texto son etiqueta
   assert.deepEqual(hashtagsIn('fondo #ff8800 y #333, calle #103, mira https://x.es/p#seccion y el C#'), [], 'ni colores, ni números, ni anclas de enlace');
   assert.deepEqual(hashtagsIn('#cafe #cafe #Café'), ['cafe', 'café']);
   assert.deepEqual(hashtagsIn(undefined, '', 'sin etiquetas'), []);
-  assert.equal(hashtagsIn(Array.from({ length: 30 }, (_, i) => '#tag' + i + 'x').join(' ')).length, 10);
+  assert.equal(hashtagsIn(Array.from({ length: 30 }, (_, i) => '#tag' + i + 'x').join(' ')).length, 22);
 });
