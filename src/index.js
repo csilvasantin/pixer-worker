@@ -78,6 +78,7 @@ import { LIMITES, esErrorLimite, respuestaLimite, conLimite, fetchConLimite, ped
 // ▤ Creación de Xpacios · «Con foto o vídeo» (DCL-ddf3203078fe9471f3796130): POST /xpacio/estimar.
 import { xpacioEstimarHandler, corsXpacio, enDesarrollo } from './xpacio-estimar.mjs';
 import { siguienteNum, renumerarDuplicados, etiquetasHonestas, contentDimensions, objetivosDeReparto, motivoDeReparto, claveObjetivo, construirTraza, NUM_KV_KEY } from './stock-via1.mjs';
+import { imageEditConfig } from './image-edit-config.mjs';
 
 // Pixer-Eleven proxy — Cloudflare Worker
 // Proxy server-side para llamadas de Pixer.ai a ElevenLabs y xAI/Grok.
@@ -2370,7 +2371,7 @@ async function imageEditHandlerConLimite(req, env) {
   const presupuesto = crearPresupuesto(LIMITES.geminiImagen);
   const { r, datos: d } = await conReintentos((intento) => pedirConLimite(url, {
     method: 'POST', headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contents: [{ parts: [{ inlineData: { mimeType: mime, data: img } }, { text: sys + '\n\nInstrucción: ' + prompt }] }], ...(['1:1','2:3','3:2','3:4','4:3','4:5','5:4','9:16','16:9','21:9'].includes(b.aspect_ratio)?{generationConfig:{responseModalities:['TEXT','IMAGE'],imageConfig:{aspectRatio:b.aspect_ratio}}}:{}) }),
+    body: JSON.stringify({ contents: [{ parts: [{ inlineData: { mimeType: mime, data: img } }, { text: sys + '\n\nInstrucción: ' + prompt }] }], ...imageEditConfig(b, model) }),
   }, { presupuesto, proveedor: 'gemini', etapa: intento > 1 ? 'edicion-reintento' : 'edicion' }), { presupuesto });
   if (!r.ok) return json({ error: 'gemini-' + r.status, detail: (d && d.error && d.error.message) || '' }, { status: r.status });
   let outImg = null, outMime = 'image/png';
