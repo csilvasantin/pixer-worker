@@ -47,7 +47,7 @@ export function grupoEscritura(metodo, ruta) {
   return null;
 }
 
-// Cuando todos los que escriben manden su credencial, esto pasa a 'todo'.
+// Si no está configurado.
 const EXIGIR_POR_DEFECTO = 'ninguno';
 
 // Una errata no puede dejar una puerta abierta sin que nadie se entere: un valor que no se entiende cuenta como 'todo'.
