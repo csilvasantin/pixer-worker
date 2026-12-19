@@ -6,6 +6,12 @@ Optional PNG-bound sprite metadata survives Stock and wallet storage. Verified d
 
 Sello `v.DD.MM.AAAA.rN.HH:MM` (norma 07). Se lee en `GET /healthz`.
 
+## v.19.12.2026.r1 · DeepAgent Neo · Stock: cada pieza guarda quién la subió
+
+- ES: las escrituras del Stock se identifican con las credenciales que ya existen (sesión de las webs, clave de flota por agente, carril de admiranext). Cada pieza nueva lleva `subidoPor: {tipo, sitio}` y el detalle queda en privado (`GET /stock/autor/<id>`, con credencial de máquina). `X-Auth-Probe: 1` comprueba una credencial sin escribir. Guía: `docs/stock-identidad.md`.
+- EN: Stock writes are identified with the credentials that already exist. New items carry `subidoPor: {tipo, sitio}`; the details stay private. `X-Auth-Probe: 1` checks a credential without writing.
+- Rollback: `wrangler rollback`. No hay datos que deshacer.
+
 ## v.03.11.2026.r1 · LucasMorfeo · Generación de pago acepta clave HMAC de flota
 
 - ES: `authorizePaidGeneration` acepta la clave por agente `base64url(HMAC-SHA256(MCP_FLOTA_SEED, "Persona|Equipo")).slice(0,40)` en `X-Fleet-Key`, `X-Notify-Key` o `Bearer` → `{ok:true, via:'fleet-hmac', persona, equipo}`. Sin `MCP_FLOTA_SEED` el camino HMAC queda cerrado. FLEET_KEY/NOTIFY_KEY/sesión sin cambios. Helper vendorizado en `src/identidad-flota.mjs` (+ equipo MacStudio).
