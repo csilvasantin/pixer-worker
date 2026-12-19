@@ -63,6 +63,20 @@ const sitioDe = req => {
   try { return new URL(req.headers.get('Origin') || '').hostname.replace(/^www\./, '').slice(0, 80); } catch { return ''; }
 };
 
+// admira.tv firma con su propia clave y comprueba sus tokens, como las demás webs. Va aquí y no en paid-auth.mjs
+// porque identificarse en el Stock no da derecho a generar pagando.
+async function correoDeAdmiraTv(req, fetchImpl) {
+  const token = (/^Bearer\s+(\S+)$/i.exec(req.headers.get('Authorization') || '') || [])[1];
+  if (!token || token.length > 4096 || sitioDe(req) !== 'admira.tv') return '';
+  try {
+    const r = await fetchImpl('https://admira.tv/auth/verify', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token }), signal: AbortSignal.timeout(10000),
+    });
+    const d = await r.json();
+    return r.ok && d.ok ? String(d.email || '') : '';
+  } catch { return ''; }
+}
+
 // {tipo, quien, sitio} o null. Lanza solo si lo hace la verificación remota, que ya se traga sus errores.
 export async function identificarEscritor(req, env, fetchImpl = fetch) {
   const ingest = req.headers.get('X-AdmiraNeXT-Ingest') || '';
@@ -70,10 +84,9 @@ export async function identificarEscritor(req, env, fetchImpl = fetch) {
     return { tipo: 'servicio', quien: 'admiranext', sitio: 'admiranext.com' };
   }
   const auth = await authorizePaidGeneration(req, env, fetchImpl);
-  if (!auth.ok) return null;
   if (auth.via === 'fleet') return ESCRITOR_FLOTA;
   if (auth.via === 'fleet-hmac') return { tipo: 'agente', quien: `${auth.persona}|${auth.equipo}`, sitio: null };
-  const correo = String(auth.email || '').trim().toLowerCase();
+  const correo = String(auth.ok ? auth.email || '' : await correoDeAdmiraTv(req, fetchImpl)).trim().toLowerCase();
   if (!correo) return null;
   const sitio = sitioDe(req) || null;
   if (correo === CORREO_AGENTES) return { tipo: 'agente', quien: correo, sitio };

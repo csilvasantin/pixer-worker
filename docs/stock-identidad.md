@@ -11,7 +11,7 @@ Quien escribe en el Stock se identifica con una credencial que ya existe, y la p
 | Un agente de la flota | `X-Fleet-Key: <clave>` | Su clave por persona y equipo |
 | Los servicios de admiranext | `X-AdmiraNeXT-Ingest: <clave>` | La que ya usan |
 
-No hace falta crear claves nuevas. Con el token hay que mandar también el `Origin` de la web que lo firmó, porque dice quién tiene que comprobarlo; el navegador lo pone solo.
+Firman tokens admira.studio, pixeria.com, xpaceos.com, admira.store y admira.tv. AInimation usa los de pixeria.com, con su ventana de acceso. No hace falta crear claves nuevas. Con el token hay que mandar también el `Origin` de la web que lo firmó, porque dice quién tiene que comprobarlo; el navegador lo pone solo.
 
 Para comprobar una credencial sin escribir nada, añade `X-Auth-Probe: 1`. Responde `200 {ok, tipo}` o `401`:
 

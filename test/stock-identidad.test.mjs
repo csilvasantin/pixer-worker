@@ -31,13 +31,14 @@ class KV {
   async list({ prefix = '' } = {}) { return { keys: [...this.map.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true }; }
 }
 
-// Studio comprueba sus propios tokens; cualquier otra salida a la red es un fallo de la prueba.
-const STUDIO = 'clave-de-studio', API = 'https://api.admira.store';
+// Cada web comprueba sus propios tokens; cualquier otra salida a la red es un fallo de la prueba.
+const STUDIO = 'clave-de-studio', TV = 'clave-de-tv', API = 'https://api.admira.store';
+const VERIFICAN = { 'https://admira.studio/auth/verify': STUDIO, 'https://admira.tv/auth/verify': TV };
 const red = async (u, opts) => {
   const url = String(u);
-  if (url === 'https://admira.studio/auth/verify') {
+  if (VERIFICAN[url]) {
     const { token: t } = JSON.parse(opts.body), [p, firma] = t.split('.');
-    const ok = firma === createHmac('sha256', STUDIO).update(`api:${p}`).digest('base64url');
+    const ok = firma === createHmac('sha256', VERIFICAN[url]).update(`api:${p}`).digest('base64url');
     return Response.json(ok ? { ok, email: JSON.parse(Buffer.from(p, 'base64url')).email } : { ok }, { status: ok ? 200 : 401 });
   }
   if (url.includes('generativelanguage.googleapis.com')) return new Response('{}', { status: 500 });
@@ -93,6 +94,9 @@ test('reconoce cada credencial y no se fía de una ajena', conRed(async () => {
   assert.equal((await id({ ...studio, Authorization: 'Bearer ' + token(STUDIO, 'agentes@silicio.admiranext.com') })).tipo, 'agente');
   assert.equal(await id({ Origin: 'https://www.pixeria.com', Authorization: 'Bearer ' + token('clave-de-pixeria', 'a@b.com') }).then(e => e.sitio), 'pixeria.com');
   assert.equal(await id({ ...studio, Authorization: 'Bearer ' + token('clave-de-pixeria', 'a@b.com') }), null, 'cada web comprueba sus propios tokens');
+  assert.deepEqual(await id({ Origin: 'https://admira.tv', Authorization: 'Bearer ' + token(TV, 'a@b.com') }), { tipo: 'persona', quien: 'a@b.com', sitio: 'admira.tv' });
+  assert.equal(await id({ Origin: 'https://admira.tv', Authorization: 'Bearer ' + token(STUDIO, 'a@b.com') }), null);
+  assert.equal(await id({ Origin: 'https://otra.tv', Authorization: 'Bearer ' + token(TV, 'a@b.com') }), null);
   assert.equal(await id({ Origin: 'https://www.pixeria.com', Authorization: 'Bearer ' + token('clave-de-pixeria', 'a@b.com', -1) }), null, 'caducado');
 }));
 
