@@ -1,4 +1,5 @@
 import { esParaPresentacion, reenviarPresentacion } from './presentacion-forward.mjs';
+import { entrenoStockHandler } from './consejeros-entreno.mjs';
 import {normalizeSprite,spritePlacement,bindSprite} from './sprite-contract.mjs';
 import {validateEditorProject} from './stock-editor-project.mjs';
 import {normalizeTextPositions,TEXT_POSITIONS_SCHEMA} from './capsule-text-positions.mjs';
@@ -5981,7 +5982,7 @@ async function stockWaitForMeta(env, id, ms = 20000) {
   }
   return null;
 }
-const STOCK_URL_IMPORT_MOTORS = ['yt-dlp', 'Telegram Import'];
+const STOCK_URL_IMPORT_MOTORS = ['yt-dlp', 'Telegram Import', 'consejero-entreno'];
 const srcClaimAlive = (env) => async (c) => { const m = c && c.id ? await stockMetaById(env, c.id) : null; return m ? (m.oculto ? 'dead' : true) : false; };
 
 // Quién puede borrar: el carril interno de admiranext (misma cabecera que el
@@ -9247,6 +9248,15 @@ export default {
         res = await telegramSetupHandler(req, env, url);
       } else if (path === '/stock/publish' && req.method === 'POST') {
         res = await stockPublishHandler(req, env, ctx);
+      } else if (path === '/stock/pedido/entreno' && ['GET','POST'].includes(req.method)) {
+        res = await entrenoStockHandler(req, env, ctx, {
+          leer: id => stockMetaById(env, id), encontrar: url => tubeExistingInStock(env, url),
+          reindexar: () => rebuildAndSyncTaggedStock(env),
+          publicar: (url, tags, persona) => stockPublishHandler(new Request(new URL('/stock/publish', req.url), {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({type:'video',motor:'consejero-entreno',sourceUrl:url,prompt:url,mime:'video/mp4',tags,comment:'Vídeo de entrenamiento · '+persona})
+          }), env, ctx),
+        });
       } else if (path === '/stock/pedido' && req.method === 'POST') {
         res = await pedidoUrlHandler(req, env, ctx);
       } else if (path === '/stock/pedido' && req.method === 'GET') {
