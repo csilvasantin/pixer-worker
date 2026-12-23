@@ -81,6 +81,7 @@ import { LIMITES, esErrorLimite, respuestaLimite, conLimite, fetchConLimite, ped
 import { xpacioEstimarHandler, corsXpacio, enDesarrollo } from './xpacio-estimar.mjs';
 import { siguienteNum, renumerarDuplicados, etiquetasHonestas, contentDimensions, objetivosDeReparto, motivoDeReparto, claveObjetivo, construirTraza, NUM_KV_KEY } from './stock-via1.mjs';
 import { imageEditConfig } from './image-edit-config.mjs';
+import { GRUPOS, ESCRITOR_FLOTA, grupoEscritura, exigeCredencial, identificarEscritor, escritorInterno, autorPublico, guardarAlta, guardarCambio, leerAutor, olvidarAutor, metaTrasCambio, registrarEscritura, informeEscrituras, puedeVerAutores } from './stock-identidad.mjs';
 
 // Pixer-Eleven proxy — Cloudflare Worker
 // Proxy server-side para llamadas de Pixer.ai a ElevenLabs y xAI/Grok.
@@ -155,7 +156,7 @@ function corsHeaders(req) {
 }
 
 // Sello de la versión publicada (norma 07: v.DD.MM.AAAA.rN.HH:MM). Se lee en GET /healthz.
-const WORKER_VERSION = 'v.27.10.2026.r2.23:49';
+const WORKER_VERSION = 'v.19.12.2026.r1.22:00';
 
 function json(body, init = {}) {
   return new Response(JSON.stringify(body), {
@@ -640,7 +641,7 @@ async function megafoniaAudioHandler(req, env, id) {
 // etiquetada 'hilo-<store>' → también enrutable por metatag y vendible como
 // inventario) y la encola para que el gemelo la ponga en su hilo musical al vuelo.
 const HILO_Q = (store) => 'hilomusical:q:' + String(store || 'default').replace(/[^a-z0-9_-]/gi, '').slice(0, 60);
-async function hiloMusicalPushHandler(req, env, ctx) {
+async function hiloMusicalPushHandler(req, env, ctx, escritor = null) {
   if (!env.STOCK_BUCKET) return json({ error: 'r2-not-bound' }, { status: 500 });
   if (!env.SIGNAGE_KV) return json({ error: 'kv-not-bound' }, { status: 500 });
   let body; try { body = await req.json(); } catch { return json({ error: 'bad-json' }, { status: 400 }); }
@@ -659,7 +660,7 @@ async function hiloMusicalPushHandler(req, env, ctx) {
       mime: body.mime || 'audio/mpeg', prompt: body.prompt || undefined,
     }),
   });
-  const pr = await stockPublishHandler(pubReq, env, ctx);
+  const pr = await stockPublishHandler(pubReq, env, ctx, { escritor });
   const pd = await pr.json().catch(() => ({}));
   if (!(pr.status < 300) || !pd.id) return json({ error: 'stock-publish-failed', detail: pd.error || ('HTTP ' + pr.status) }, { status: 502 });
   // 2) ENCOLA para el hilo del gemelo (reproducción al vuelo).
@@ -686,7 +687,7 @@ async function hiloMusicalNextHandler(req, env, url) {
 // la cámara detecta ese público. Cierra el bucle "la pantalla te ve → contenido a medida".
 const SEG_AUD_DESC = { f: 'una mujer', m: 'un hombre', all: 'público general' };
 const SEG_AGE_DESC = { nino: 'de público infantil', joven: 'joven (13-30 años)', adulto: 'adulto (30-55)', senior: 'sénior (55-70)', vejez: 'de tercera edad (70+)' };
-async function segmentadoGenerateHandler(req, env, ctx) {
+async function segmentadoGenerateHandler(req, env, ctx, escritor = null) {
   if (!env.GEMINI_API_KEY) return json({ error: 'server-missing-key', service: 'gemini' }, { status: 500 });
   if (!env.STOCK_BUCKET) return json({ error: 'r2-not-bound' }, { status: 500 });
   let body; try { body = await req.json(); } catch { return json({ error: 'bad-json' }, { status: 400 }); }
@@ -720,7 +721,7 @@ async function segmentadoGenerateHandler(req, env, ctx) {
       prompt: segPrompt,
     }),
   });
-  const pr = await stockPublishHandler(pubReq, env, ctx);
+  const pr = await stockPublishHandler(pubReq, env, ctx, { escritor });
   const pd = await pr.json().catch(() => ({}));
   if (!(pr.status < 300) || !pd.id) return json({ error: 'stock-publish-failed', detail: pd.error || ('HTTP ' + pr.status) }, { status: 502 });
   return json({ ok: true, id: pd.id, url: pd.url, audience, age, category, segTag, store });
@@ -2070,7 +2071,7 @@ async function xaiVideoPollHandlerConLimite(req, env, ctx, requestId) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(archiveBody({ providerUrl: src, prompt: job.prompt, title: job.title })),
-      }), env, ctx || { waitUntil() {} });
+      }), env, ctx || { waitUntil() {} }, { escritor: escritorInterno('clip-xai') });
       const saved = await pub.json().catch(() => ({}));
       if (!pub.ok || !saved.url) {
         return json({ error: 'archive-failed', request_id: requestId, detail: saved.error || pub.status }, { status: 502 });
@@ -4191,7 +4192,7 @@ async function handleTelegramAttachment(env, ctx, req, chatId, msg, media) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: media.kind, motor: 'Telegram Import', base64: bytesToB64(bytes), mime, comment: caption, title: caption ? caption.slice(0, 80) : null }),
     });
-    const pr = await stockPublishHandler(pubReq, env, ctx); // notifica el éxito él mismo
+    const pr = await stockPublishHandler(pubReq, env, ctx, { escritor: escritorInterno('telegram') }); // notifica el éxito él mismo
     if (!pr.ok) {
       const t = await pr.text().catch(() => '');
       await saveTelegramImportFailure(env, { chatId, link: '(adjunto)', format: media.kind, comment: caption, host: 'telegram', phase: 'attach-publish', detail: `${pr.status} ${t}` }).catch(() => null);
@@ -4513,7 +4514,7 @@ export async function pedidoUrlHandler(req, env, ctx) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'image', motor: 'Telegram Import', sourceUrl: p.url, prompt: p.url, comment: p.comentario, title: (p.comentario.split('\n')[0] || host).slice(0, 80) }),
     });
-    const pr = await stockPublishHandler(pubReq, env, ctx);
+    const pr = await stockPublishHandler(pubReq, env, ctx, { escritor: escritorInterno('icqgram', p.email ? { tipo: 'persona', quien: p.email, sitio: 'admira.live' } : null) });
     const pj = await pr.clone().json().catch(() => ({}));
     if (pr.ok && pj && pj.id) {
       await recordar(pj.id);
@@ -4732,7 +4733,7 @@ async function telegramWebhookHandler(req, env, ctx) {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ type: 'image', motor: 'Telegram Import', sourceUrl: imgSrc, comment, title: comment ? comment.slice(0, 80) : (imgName || null) }),
         });
-        const pr = await stockPublishHandler(pubReq, env, ctx); // notifica el éxito él mismo
+        const pr = await stockPublishHandler(pubReq, env, ctx, { escritor: escritorInterno('telegram') }); // notifica el éxito él mismo
         if (!pr.ok) {
           const t = await pr.text().catch(() => '');
           const saved = await saveTelegramImportFailure(env, { chatId, link, format: 'image', comment, host, phase: 'image-publish', detail: `${pr.status} ${t}` }).catch(() => null);
@@ -4823,7 +4824,7 @@ async function telegramWebhookHandler(req, env, ctx) {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ type: 'image', motor: 'Telegram Import', sourceUrl: og.image, comment, title: comment ? comment.slice(0, 80) : null, prompt: link }),
             });
-            const pr = await stockPublishHandler(pubReq, env, ctx);
+            const pr = await stockPublishHandler(pubReq, env, ctx, { escritor: escritorInterno('telegram') });
             if (pr.ok) {
               await tgSend(env, chatId, `🖼️ No había vídeo en el enlace: rescatada la <b>imagen</b> del post y publicada en Stock.\n<code>${escHtml(link)}</code>`);
               if (flags.capsula) { const pj = await pr.clone().json().catch(() => ({})); await tgEncolarCapsula(env, req, chatId, link, flags, { orientacion: pj.orientacion }); }
@@ -5163,6 +5164,7 @@ async function stockInteractiveHandler(req, env, ctx) {
     createdAt: antes && antes.createdAt ? antes.createdAt : new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     source: 'ainimation',
+    subidoPor: autorPublico(ESCRITOR_FLOTA),   // esta ruta pide la clave de flota más arriba
     num: antes && antes.num ? antes.num : undefined,
   };
   if (htmlBytes) await env.STOCK_BUCKET.put(assetKey, htmlBytes, {
@@ -5171,6 +5173,7 @@ async function stockInteractiveHandler(req, env, ctx) {
   await env.STOCK_BUCKET.put(metaKey, JSON.stringify(rec), {
     httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
   });
+  ctx.waitUntil(guardarAlta(env, id, ESCRITOR_FLOTA).catch(avisoAutor));
   await rebuildStockIndex(env);
   return json({ ok: true, id, url: rec.url, category: rec.category, actualizado: !!antes });
 }
@@ -5334,11 +5337,11 @@ async function siteCapsuleGemini(env, source) {
   return result;
 }
 
-async function siteCapsulePublish(req, env, ctx, payload) {
+async function siteCapsulePublish(req, env, ctx, payload, escritor) {
   const internal = new Request(new URL('/stock/publish', req.url).toString(), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
-  const response = await stockPublishHandler(internal, env, ctx);
+  const response = await stockPublishHandler(internal, env, ctx, { escritor });
   const result = await response.json().catch(() => ({}));
   if (!response.ok || !result.ok) throw new Error(result.error || `publish-${response.status}`);
   return result;
@@ -5682,7 +5685,7 @@ async function capsulaUrlColaHandler(req, env) {
   return json({ ok: true, jobs });
 }
 
-async function stockSiteCapsuleHandler(req, env, ctx) {
+async function stockSiteCapsuleHandler(req, env, ctx, escritor = null) {
   const origin = req.headers.get('Origin') || '';
   if (origin !== 'https://admira.academy' && origin !== 'https://www.admira.academy' && !LOCAL_ORIGIN_RE.test(origin)) {
     return json({ error: 'forbidden-origin' }, { status: 403 });
@@ -5757,7 +5760,7 @@ async function stockSiteCapsuleHandler(req, env, ctx) {
         type: 'image', motor: 'Site Capsule · preview', prompt: canonical.href,
         title: `${title} · previo`, sourceUrl: imageUrl.href,
         tags: ['formacion', counselorTag, 'site', summary.dimension], quality: 'good',
-      });
+      }, escritor);
       const object = await env.STOCK_BUCKET.get(`stock/${published.id}/meta.json`);
       preview = object ? await object.json() : { ...published, type: 'image', prompt: canonical.href, tags: ['formacion', counselorTag, 'site', summary.dimension, 'good'] };
     }
@@ -5766,7 +5769,7 @@ async function stockSiteCapsuleHandler(req, env, ctx) {
     const publishedCapsule = await siteCapsulePublish(req, env, ctx, {
       type: 'capsula', motor: 'Site Capsule · Gemini', prompt: canonical.href, title, comment,
       externalRef: preview.id, thumbnail: preview.url, tags: ['formacion', counselorTag, 'site', summary.dimension], quality: 'good',
-    });
+    }, escritor);
     const object = await env.STOCK_BUCKET.get(`stock/${publishedCapsule.id}/meta.json`);
     capsule = object ? await object.json() : { ...publishedCapsule, type: 'capsula', prompt: canonical.href, title, comment, externalRef: preview.id, thumbnail: preview.url, tags: ['formacion', counselorTag, 'site', summary.dimension, 'good'] };
     await rebuildStockIndex(env);
@@ -6067,6 +6070,25 @@ function stagingKeyOk(key) {
     && /^uploads\/[a-z0-9-]{6,64}\.[a-z0-9]{1,8}$/.test(key);
 }
 
+const avisoAutor = e => console.warn(JSON.stringify({ message: 'stock autor no guardado', error: String(e).slice(0, 160) }));
+
+// GET /stock/autor/:id → quién subió la pieza y quién la ha cambiado. GET /stock/escritores?dias=14 → quién
+// escribe en el Stock, con y sin credencial. Los dos piden credencial de máquina: el primero lleva correos.
+async function stockAutorHandler(req, env, url) {
+  if (!puedeVerAutores(await identificarEscritor(req, env))) return json({ error: 'unauthorized' }, { status: 401 });
+  if (!env.SIGNAGE_KV) return json({ error: 'kv-not-bound' }, { status: 500 });
+  const noStore = { headers: { 'Cache-Control': 'no-store' } };
+  if (url.pathname === '/stock/escritores') {
+    const dias = Math.max(1, Math.min(30, parseInt(url.searchParams.get('dias'), 10) || 14));
+    return json({ ok: true, dias, exige: GRUPOS.filter(g => exigeCredencial(env, g)), ...(await informeEscrituras(env, dias)) }, noStore);
+  }
+  const id = url.pathname.slice('/stock/autor/'.length);
+  if (!/^[A-Za-z0-9-]+$/.test(id)) return json({ error: 'bad-id' }, { status: 400 });
+  const meta = await stockMetaById(env, id);
+  if (!meta) return json({ error: 'not-found' }, { status: 404 });
+  return json({ ok: true, id, identificada: !!meta.subidoPor, ...(await leerAutor(env, id)) }, noStore);
+}
+
 async function stockUploadInitHandler(req, env) {
   if (!env.STOCK_BUCKET) return json({ error: 'r2-not-bound' }, { status: 500 });
   let body = {};
@@ -6172,11 +6194,14 @@ async function stockUploadAbortHandler(req, env) {
   return json({ ok: true, aborted: true });
 }
 
-export async function stockPublishHandler(req, env, ctx) {
+// `escritor` es quien publica (src/stock-identidad.mjs): lo pone la puerta del router o, en las publicaciones
+// internas, quien llama. null = no se ha identificado.
+export async function stockPublishHandler(req, env, ctx, { escritor = null, anotar = null } = {}) {
   if (!env.STOCK_BUCKET) return json({ error: 'r2-not-bound' }, { status: 500 });
 
   let body;
   try { body = await req.json(); } catch { return json({ error: 'bad-json' }, { status: 400 }); }
+  if (anotar) anotar(body && body.motor);
   const { type, motor, prompt, costEst, mime, base64, sourceUrl, thumbnail, comment, title } = body;
   // A preview must never enter the publication/supersede path, even if a caller errs.
   if (body.previewOnly === true) return json({ error: 'preview-cannot-publish' }, { status: 409 });
@@ -6358,8 +6383,9 @@ export async function stockPublishHandler(req, env, ctx) {
       const auto = await generateAutoMeta(env, {title, prompt, comment, type, motor, importContext, frames:body.analysisFrames});
       const enriched = inferredSearchTags({manual:ownerMeta.tags || [], comment, title,
         description:importContext.description, generated:auto.tags});
-      ownerMeta = {...ownerMeta, ...(Array.isArray(ownerMeta.routingTags) ? {} : {routingSource:ownerMeta.routingSource || {tags:ownerMeta.tags || [],comment:ownerMeta.comment || ''}}),
-        tags:enriched, searchContext:importContext, tagging:taggingEvidence(importContext,{title,comment},auto)};
+      ownerMeta = metaTrasCambio({...ownerMeta, ...(Array.isArray(ownerMeta.routingTags) ? {} : {routingSource:ownerMeta.routingSource || {tags:ownerMeta.tags || [],comment:ownerMeta.comment || ''}}),
+        tags:enriched, searchContext:importContext, tagging:taggingEvidence(importContext,{title,comment},auto)}, escritor);
+      ctx.waitUntil(guardarCambio(env, ownerId, 'reimportar', escritor).catch(avisoAutor));
       await env.STOCK_BUCKET.put(`stock/${ownerId}/meta.json`,JSON.stringify(ownerMeta),{httpMetadata:{contentType:'application/json',cacheControl:'public, max-age=300'}});
     }
     // Reimporting identical content keeps its identity, history and user tags.
@@ -6677,6 +6703,8 @@ export async function stockPublishHandler(req, env, ctx) {
     catalogo,
     // Null is intentional: replacing a binary cannot inherit the old master's copy layers.
     composition:compositionIn?bindComposition(compositionIn,contentHash,{type,width:measuredDimensions.ancho,height:measuredDimensions.alto}):null,
+    // Solo el tipo de cuenta: este JSON es público. El nombre va aparte, en KV (stock-identidad.mjs).
+    subidoPor: autorPublico(escritor),
     // sha256 hex del binario completo: es la llave de la dedup por contenido.
     contentHash,
     createdAt: new Date(ts).toISOString(),
@@ -6706,6 +6734,7 @@ export async function stockPublishHandler(req, env, ctx) {
   await env.STOCK_BUCKET.put(metaKey, JSON.stringify(meta), {
     httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
   });
+  ctx.waitUntil(guardarAlta(env, id, escritor).catch(avisoAutor));
   // Índices de dedup. Se ESPERAN (no waitUntil): el doble clic llega en
   // milisegundos y la segunda petición tiene que encontrar ya la marca.
   await Promise.all([
@@ -6910,7 +6939,7 @@ async function stockListHandler(req, env, url) {
 // precio, fp, ph…). Lo usa la "pasada de transparencia": recortar el fondo de
 // los muebles viejos (JPEG con fondo) y dejarlos PNG transparentes sin perder
 // referencias ni duplicar. (Carlos 2026-06-11)
-async function stockReassetHandler(req, env, ctx) {
+async function stockReassetHandler(req, env, ctx, escritor = null) {
   if (!env.STOCK_BUCKET) return json({ error: 'r2-not-bound' }, { status: 500 });
   let b; try { b = await req.json(); } catch { return json({ error: 'bad-json' }, { status: 400 }); }
   const id = b.id;
@@ -6935,11 +6964,13 @@ async function stockReassetHandler(req, env, ctx) {
   meta.assetKey = newAssetKey; meta.mime = mime; meta.ext = ext; meta.size = bytes.length;
   meta.contentHash=contentHash;meta.sprite=spriteNext;
   meta.composition=null; // A replaced raster cannot retain the old binary's exact-copy declaration.
+  meta.subidoPor = autorPublico(escritor); // El fichero es otro: responde de él quien lo ha puesto.
   await env.STOCK_BUCKET.put(`stock/${id}/meta.json`, JSON.stringify(meta), {
     httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
   });
   if (previousHash !== contentHash) await stockForgetHash(env, previousHash, id);
   await stockRememberHash(env, contentHash, id);
+  ctx.waitUntil(guardarAlta(env, id, escritor).catch(avisoAutor));
   ctx.waitUntil(rebuildStockIndex(env));
   return json({ ok: true, id, mime, size: bytes.length });
 }
@@ -7190,6 +7221,7 @@ async function stockPatchMetaHandler(req, env, ctx, id) {
     await env.STOCK_BUCKET.put(metaKey, JSON.stringify(next), {
       httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
     });
+    ctx.waitUntil(guardarCambio(env, id, 'ficha', escritorInterno('clave-de-edicion')).catch(avisoAutor));
     ctx.waitUntil(rebuildAndSyncTaggedStock(env));
     const tagsHtml = next.tags.length ? next.tags.map(t => '<code>#' + escHtml(t) + '</code>').join(' ') : '<i>(sin etiquetas)</i>';
     const catHtml = next.catalogo ? `\n📒 ${escHtml(next.catalogo.nombre || next.catalogo.id)} · <code>${escHtml(next.catalogo.id)}</code>` : '\n📒 <i>(sin catálogo)</i>';
@@ -7255,7 +7287,7 @@ async function stockRecategorizeHandler(req, env) {
 }
 
 // POST /stock/:id/tags — sobrescribe meta.tags con la lista del body { tags: [...] }
-async function stockEditTagsHandler(req, env, ctx, id) {
+async function stockEditTagsHandler(req, env, ctx, id, escritor = null) {
   if (!env.STOCK_BUCKET) return json({ error: 'r2-not-bound' }, { status: 500 });
   if (!/^[A-Za-z0-9-]+$/.test(id)) return json({ error: 'bad-id' }, { status: 400 });
 
@@ -7279,9 +7311,11 @@ async function stockEditTagsHandler(req, env, ctx, id) {
   // Override manual opcional de la segmentación (si el body los trae y son válidos).
   if (STOCK_AUDIENCES.includes(body.audience)) meta.audience = body.audience;
   if (STOCK_CATEGORIES.includes(body.category)) meta.category = body.category;
+  meta = metaTrasCambio(meta, escritor);
   await env.STOCK_BUCKET.put(metaKey, JSON.stringify(meta), {
     httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
   });
+  ctx.waitUntil(guardarCambio(env, id, 'etiquetas', escritor).catch(avisoAutor));
   ctx.waitUntil(rebuildAndSyncTaggedStock(env));
 
   // Notify (silencioso si los tags no han cambiado)
@@ -7352,6 +7386,7 @@ async function stockDeleteHandler(req, env, ctx, id) {
   let meta = null;
   try { meta = await metaObj.json(); } catch {}
   if (meta && meta.contentHash) ctx.waitUntil(stockForgetHash(env, meta.contentHash, id));
+  ctx.waitUntil(olvidarAutor(env, id).catch(avisoAutor));
 
   const keysToDelete = [metaKey];
   if (meta?.editorProjectUrl) keysToDelete.push(`stock/${id}/editor-project.json`);
@@ -8975,14 +9010,35 @@ export default {
     const path = url.pathname;
     const t0 = Date.now();
     let res;
+    let escritor = null;
+    let anotarEscritura = null;
+    let cortada = false;   // ya contestó la puerta de escritura: queda en su registro, no en Telegram
     try {
+      // Puerta de escritura del Stock: src/stock-identidad.mjs y docs/stock-identidad.md.
+      const grupo = grupoEscritura(req.method, path);
+      if (grupo) {
+        escritor = await identificarEscritor(req, env);
+        const rechazada = !escritor && exigeCredencial(env, grupo);
+        anotarEscritura = motor => ctx.waitUntil(registrarEscritura(env, { req, grupo, escritor, motor, rechazada }).catch(avisoAutor));
+        if (req.headers.get('X-Auth-Probe') === '1') {
+          cortada = true;
+          // Comprobar una credencial sin escribir nada.
+          res = escritor ? json({ ok: true, tipo: escritor.tipo }) : json({ error: 'unauthorized' }, { status: 401 });
+        } else if (rechazada) {
+          cortada = true;
+          anotarEscritura();
+          res = json({ error: 'unauthorized', detail: 'Inicia sesión para guardar en el Stock.' }, { status: 401 });
+        } else if (grupo !== 'publicar') {
+          anotarEscritura();   // la publicación se anota al leer su cuerpo, para saber el motor
+        }
+      }
       if (isPaidGeneration(req.method, path)) {
         const auth = await authorizePaidGeneration(req, env);
         if (!auth.ok) res = json({ error: 'unauthorized' }, { status: 401 });
         else if (req.headers.get('X-Auth-Probe') === '1') res = json({ ok: true, via: auth.via });
       }
       if (res) {
-        // La puerta de generación de pago ya contestó.
+        // La puerta de generación de pago o la de escritura del Stock ya contestó.
       } else if (path === '/healthz') {
         res = json({ ok: true, version: WORKER_VERSION, hasPosterKey: !!env.STOCK_POSTER_KEY, hasElevenKey: !!env.ELEVENLABS_KEY, hasXaiKey: !!env.XAI_KEY, hasGcpKey: !!env.GCP_SA_KEY, hasGeminiKey: !!env.GEMINI_API_KEY, hasOpenRouterKey: !!env.OPENROUTER_KEY, hasStockBucket: !!env.STOCK_BUCKET, hasSignageKv: !!env.SIGNAGE_KV, notificationAggregatorAvailable: !!env.SIGNAGE_KV });
       } else if ((path === '/grok/latest.json' || path === '/grok/latest') && req.method === 'GET') {
@@ -9006,7 +9062,7 @@ export default {
       } else if (path.startsWith('/megafonia/audio/') && req.method === 'GET') {
         res = await megafoniaAudioHandler(req, env, path.slice('/megafonia/audio/'.length));
       } else if (path === '/hilomusical/push' && req.method === 'POST') {
-        res = await hiloMusicalPushHandler(req, env, ctx);
+        res = await hiloMusicalPushHandler(req, env, ctx, escritor);
       } else if (path === '/hilomusical/next' && req.method === 'GET') {
         res = await hiloMusicalNextHandler(req, env, url);
       } else if ((path === '/hilomusical/next' || path === '/megafonia/next') && req.method === 'DELETE') {
@@ -9021,7 +9077,7 @@ export default {
         // las fotos no se guardan.
         res = await xpacioEstimarHandler(req, env, { waitUntil: p => ctx.waitUntil(p) });
       } else if (path === '/segmentado/generate' && req.method === 'POST') {
-        res = await segmentadoGenerateHandler(req, env, ctx);
+        res = await segmentadoGenerateHandler(req, env, ctx, escritor);
       } else if (path.startsWith('/da/') && (req.method === 'POST' || req.method === 'GET')) {
         res = await daProxyHandler(req, env);
       } else if ((path === '/locations' || path.startsWith('/locations/') || path === '/playout' || path.startsWith('/playout/')) && (req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE' || req.method === 'PUT')) {
@@ -9246,7 +9302,9 @@ export default {
       } else if (path === '/telegram/setup' && req.method === 'GET') {
         res = await telegramSetupHandler(req, env, url);
       } else if (path === '/stock/publish' && req.method === 'POST') {
-        res = await stockPublishHandler(req, env, ctx);
+        res = await stockPublishHandler(req, env, ctx, { escritor, anotar: anotarEscritura });
+      } else if ((path.startsWith('/stock/autor/') || path === '/stock/escritores') && req.method === 'GET') {
+        res = await stockAutorHandler(req, env, url);
       } else if (path === '/stock/pedido' && req.method === 'POST') {
         res = await pedidoUrlHandler(req, env, ctx);
       } else if (path === '/stock/pedido' && req.method === 'GET') {
@@ -9286,7 +9344,7 @@ export default {
       } else if (path === '/capsula/url/cola' && req.method === 'GET') {
         res = await capsulaUrlColaHandler(req, env);
       } else if (path === '/stock/site-capsule' && req.method === 'POST') {
-        res = await stockSiteCapsuleHandler(req, env, ctx);
+        res = await stockSiteCapsuleHandler(req, env, ctx, escritor);
       } else if (path === '/stock/reindex' && req.method === 'POST') {
         // Reconstruye el índice (asigna num a los assets sin él) bajo demanda. Auth NOTIFY_KEY.
         let _b = {}; try { _b = await req.json(); } catch {}
@@ -9345,7 +9403,7 @@ export default {
       } else if (path === '/stock/recategorize' && req.method === 'POST') {
         res = await stockRecategorizeHandler(req, env);
       } else if (path === '/stock/reasset' && req.method === 'POST') {
-        res = await stockReassetHandler(req, env, ctx);
+        res = await stockReassetHandler(req, env, ctx, escritor);
       } else if (path === '/stock/poster' && req.method === 'POST') {
         res = await stockPosterHandler(req, env, ctx);
       } else if (path.startsWith('/stock/poster/') && req.method === 'GET') {
@@ -9358,7 +9416,7 @@ export default {
         res = await stockTrackHandler(req, env, ctx, id);
       } else if (path.match(/^\/stock\/[^/]+\/tags$/) && req.method === 'POST') {
         const id = path.split('/')[2];
-        res = await stockEditTagsHandler(req, env, ctx, id);
+        res = await stockEditTagsHandler(req, env, ctx, id, escritor);
       } else if (path.match(/^\/stock\/[^/]+\/rating$/) && req.method === 'POST') {
         const id = path.split('/')[2];
         res = await stockRatingHandler(req, env, ctx, id);
@@ -9373,7 +9431,7 @@ export default {
       res = respuestaLimite(e) || json({ error: 'worker-exception', message: String(e) }, { status: 500 });
     }
     const ms = Date.now() - t0;
-    await handleAutomaticHttpNotification(ctx, env, req, path, res, ms);
+    if (!cortada) await handleAutomaticHttpNotification(ctx, env, req, path, res, ms);
     const cors = path === '/xpacio/estimar' ? corsXpacio(req.headers.get('Origin') || '', enDesarrollo(req)) : corsHeaders(req);
     Object.entries(cors).forEach(([k, v]) => {
       // No pisar un Access-Control-Allow-Origin:* que el handler ponga a propósito
