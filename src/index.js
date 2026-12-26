@@ -1,3 +1,4 @@
+import {normalizeClip, sameClip, clipSourceKey} from './import-clip.mjs';
 import { esParaPresentacion, reenviarPresentacion } from './presentacion-forward.mjs';
 import { entrenoStockHandler } from './consejeros-entreno.mjs';
 import {normalizeSprite,spritePlacement,bindSprite} from './sprite-contract.mjs';
@@ -5850,7 +5851,7 @@ async function stockHashLookup(env, hash) {
   if (env.SIGNAGE_KV) { try { id = await env.SIGNAGE_KV.get(kvKey); } catch {} }
   if (id) {
     const meta = await stockMetaById(env, id);
-    if (meta && meta.contentHash === hash) return id;
+    if (meta && !meta.clip && meta.contentHash === hash) return id;
     try { await env.SIGNAGE_KV.delete(kvKey); } catch {}
   }
   try {
@@ -5860,10 +5861,10 @@ async function stockHashLookup(env, hash) {
       // El índice puede ir por detrás (se regenera en waitUntil tras cada
       // borrado): un asset recién borrado aún figura. Se comprueba su meta
       // antes de fiarse y de volver a apuntarlo en KV.
-      const hit = (items || []).find(m => m && m.contentHash === hash && m.id);
+      const hit = (items || []).find(m => m && !m.clip && m.contentHash === hash && m.id);
       if (hit) {
         const meta = await stockMetaById(env, hit.id);
-        if (meta && meta.contentHash === hash) { await stockRememberHash(env, hash, hit.id); return hit.id; }
+        if (meta && !meta.clip && meta.contentHash === hash) { await stockRememberHash(env, hash, hit.id); return hit.id; }
       }
     }
   } catch {}
@@ -6179,6 +6180,7 @@ export async function stockPublishHandler(req, env, ctx) {
   let body;
   try { body = await req.json(); } catch { return json({ error: 'bad-json' }, { status: 400 }); }
   const { type, motor, prompt, costEst, mime, base64, sourceUrl, thumbnail, comment, title } = body;
+  let clip;try{clip=normalizeClip(body.clip);if(clip && (motor!=='yt-dlp'||!['audio','video'].includes(type)||body.externalId))throw Error('invalid-clip');}catch{return json({error:'invalid-clip'},{status:400});}
   // A preview must never enter the publication/supersede path, even if a caller errs.
   if (body.previewOnly === true) return json({ error: 'preview-cannot-publish' }, { status: 409 });
   let editableCapsula = null, capsulaParent = null;
@@ -6334,10 +6336,11 @@ export async function stockPublishHandler(req, env, ctx) {
   //   un asset con ese hash, se responde reused sin bajar nada.
   // · reciente: mismo title+motor+sourceUrl dentro de la ventana → reused.
   const existingMeta = externalId ? await stockMetaById(env, id) : null;
-  const hashHint = !spriteIn && !editorProject && !compositionIn && isSha256Hex(body.contentHash) ? body.contentHash : null;
-  const recentInput = externalId || compositionIn || editorProject || spriteIn ? null : recentFingerprintInput({ title, motor, sourceUrl });
+  const hashHint = !clip && !spriteIn && !editorProject && !compositionIn && isSha256Hex(body.contentHash) ? body.contentHash : null;
+  const recentInput = clip || externalId || compositionIn || editorProject || spriteIn ? null : recentFingerprintInput({ title, motor, sourceUrl });
   let srcKey = null; // clave de origen de importaciones por URL (se calcula más abajo)
   const reusedResponse = async (ownerId, reason, ownerMeta, verifiedContent = false) => {
+    if(!sameClip(clip,ownerMeta?.clip))return json({error:'clip-identity-conflict'},{status:409});
     if(spriteIn){
       if(!verifiedContent||!ownerMeta||JSON.stringify(ownerMeta.fp)!==JSON.stringify(body.fp)||ownerMeta.ph!==body.ph)return json({error:'sprite-placement-conflict',id:ownerId},{status:409});
       if(ownerMeta.sprite&&JSON.stringify(normalizeSprite(ownerMeta.sprite))!==JSON.stringify(spriteIn))return json({error:'sprite-metadata-conflict',id:ownerId},{status:409});
@@ -6389,6 +6392,7 @@ export async function stockPublishHandler(req, env, ctx) {
     createdAt: (ownerMeta && ownerMeta.createdAt) || null,
     contentHash: (ownerMeta && ownerMeta.contentHash) || null,
     composition:ownerMeta?.composition||null,
+    clip:ownerMeta?.clip||null,
     tags: ownerMeta?.tags || [], orientacion: ownerMeta?.orientacion || null,
     ...(importContext ? {routingSource:ownerMeta?.routingSource,tagging:ownerMeta?.tagging} : {}),
     ancho: ownerMeta?.ancho || null, alto: ownerMeta?.alto || null,
@@ -6405,16 +6409,17 @@ export async function stockPublishHandler(req, env, ctx) {
   const srcLink = [prompt, sourceUrl].map(v => String(v || '').trim()).find(v => /^https?:\/\//i.test(v)) || '';
   srcKey = (!externalId && !compositionIn && STOCK_URL_IMPORT_MOTORS.includes(String(motor || '')) && srcLink)
     ? await importSourceKeyResolved(srcLink) : null;
+  if(clip && !srcKey)return json({error:'clip-source-required'},{status:400});
   const mediaVariant = srcKey && ['audio', 'video'].includes(type);
   if (mediaVariant) {
     const legacyKey = srcKey;
-    srcKey = legacyKey + ':' + type;
+    srcKey = clipSourceKey(legacyKey,type,clip);
     const legacy = await stockLiveSourceOwner(env, legacyKey);
-    if (legacy?.type === type) return reusedResponse(legacy.id, 'duplicate_source', legacy);
+    if (!clip && legacy?.type === type && !legacy.clip) return reusedResponse(legacy.id, 'duplicate_source', legacy);
   }
   if (srcKey) {
     const srcOwner = await stockLiveSourceOwner(env, srcKey);
-    if (srcOwner && srcOwner.id !== id) return reusedResponse(srcOwner.id, 'duplicate_source', srcOwner);
+    if (srcOwner && srcOwner.id !== id && sameClip(clip,srcOwner.clip)) return reusedResponse(srcOwner.id, 'duplicate_source', srcOwner);
   }
   if (recentInput) {
     const recentId = await stockRecentLookup(env, recentInput);
@@ -6503,6 +6508,20 @@ export async function stockPublishHandler(req, env, ctx) {
   const dedupSettle = async (written) => {
     // An editable publication is a new revision, even when its rendered bytes match.
     if (editorProject) { decision = {action:'create'}; return null; }
+    // Clips have their own source+media+interval claim. Never put a clip in the
+    // whole-file hash index: identical frames at different times have different provenance.
+    if (clip) {
+      decision={action:'create'};
+      if(!srcKey)return json({error:'clip-source-required'},{status:400});
+      const claim=await stockTryClaim(env,await stockClaimKey('src',srcKey),{id,at:new Date().toISOString(),kind:'src',key:srcKey},{aliveOf:srcClaimAlive(env)});
+      if(!claim.won && claim.claim?.id && claim.claim.id!==id){
+        if(written)try{await env.STOCK_BUCKET.delete(assetKey);}catch{}
+        const owner=await stockWaitForMeta(env,claim.claim.id);
+        if(owner)return reusedResponse(owner.id,'duplicate_source',owner,true);
+        return json({ok:false,reason:'import-in-progress',retryable:true,id:claim.claim.id},{status:409});
+      }
+      return null;
+    }
     const hashOwnerId = contentHash ? await stockHashLookup(env, contentHash) : null;
     decision = stockDedupDecision({ id, externalId, existingMeta, contentHash, hashOwnerId });
     if (decision.action === 'create' && !externalId && isSha256Hex(contentHash)) {
@@ -6637,6 +6656,7 @@ export async function stockPublishHandler(req, env, ctx) {
     id,
     type,
     motor: String(motor).slice(0, 80),
+    ...(clip?{clip}:{}),
     prompt: String(prompt || '').slice(0, 1000),
     title: title ? String(title).slice(0, 300) : null,
     comment: comment ? String(comment).slice(0, 2000) : null,
@@ -6710,7 +6730,7 @@ export async function stockPublishHandler(req, env, ctx) {
   // Índices de dedup. Se ESPERAN (no waitUntil): el doble clic llega en
   // milisegundos y la segunda petición tiene que encontrar ya la marca.
   await Promise.all([
-    editorProject ? Promise.resolve() : stockRememberHash(env, contentHash, id),
+    editorProject || clip ? Promise.resolve() : stockRememberHash(env, contentHash, id),
     stockRememberRecent(env, recentInput, id),
   ]);
 
@@ -6790,7 +6810,7 @@ export async function stockPublishHandler(req, env, ctx) {
     }));
   }
 
-  return json({ ok: true, id, ...(editorProject ? {editorProjectUrl,externalRef:meta.externalRef,versionRoot:meta.versionRoot} : {}), num: meta.num || null, index: indexed.receipt, orientacion: meta.orientacion || null, tags: meta.tags || [], ...(importContext ? {routingSource:meta.routingSource,tagging:meta.tagging} : {}), url: publicUrl, createdAt: meta.createdAt, contentHash,composition:meta.composition||null, poster: meta.poster || null, thumbnail: meta.thumbnail || null, validacion: meta.validacion || null, ...(meta.capsuleSource ? { capsuleSource: meta.capsuleSource, superseded } : {}), ...(replacing ? { replaced: true, reason: decision.reason } : {}) });
+  return json({ ok: true, id, clip:meta.clip||null, ...(editorProject ? {editorProjectUrl,externalRef:meta.externalRef,versionRoot:meta.versionRoot} : {}), num: meta.num || null, index: indexed.receipt, orientacion: meta.orientacion || null, tags: meta.tags || [], ...(importContext ? {routingSource:meta.routingSource,tagging:meta.tagging} : {}), url: publicUrl, createdAt: meta.createdAt, contentHash,composition:meta.composition||null, poster: meta.poster || null, thumbnail: meta.thumbnail || null, validacion: meta.validacion || null, ...(meta.capsuleSource ? { capsuleSource: meta.capsuleSource, superseded } : {}), ...(replacing ? { replaced: true, reason: decision.reason } : {}) });
 }
 
 async function stockListFromIndex(env, req, limit) {
