@@ -74,3 +74,35 @@ test('reimportar la misma URL (aunque el binario cambie) → duplicate_source, n
   assert.equal(again.id, first.id);
   assert.equal(metas(e).length, 1);
 }));
+
+
+test('whole video, two ranges and audio have distinct identities; same range reuses only itself', async()=>{
+ const env={STOCK_BUCKET:r2Conditions(new Bucket())};
+ const send=async(extra)=>{
+  const response=await stockPublishHandler(req(body({prompt:'https://youtu.be/ly7cXmnB1-Y',...extra})),env,ctx);
+  assert.equal(response.status,200);const data=await response.json();await Promise.all(pending);return data;
+ };
+ const full=await send({});
+ const first=await send({clip:{start:837,end:867}});
+ const second=await send({clip:{start:867,end:897}});
+ const audio=await send({type:'audio',mime:'audio/mpeg',clip:{start:837,end:867}});
+ assert.equal(new Set([full.id,first.id,second.id,audio.id]).size,4);
+ assert.deepEqual(first.clip,{start:837,end:867});
+ assert.equal((await send({clip:{start:837,end:867}})).id,first.id);
+ assert.equal((await send({})).id,full.id);
+ assert.equal(metas(env).length,4);
+});
+test('concurrent identical clip imports reserve one asset, separate from a complete video',async()=>{
+ const env={STOCK_BUCKET:r2Conditions(new Bucket())};
+ const results=await Promise.all([1,2,3].map(()=>stockPublishHandler(req(body({prompt:'https://youtu.be/ly7cXmnB1-Y',clip:{start:837,end:867}})),env,ctx).then(r=>r.json())));
+ await Promise.all(pending);
+ assert.equal(new Set(results.map(r=>r.id)).size,1);assert.equal(metas(env).length,1);
+ for(const r of results)assert.deepEqual(r.clip,{start:837,end:867});
+});
+test('invalid clip metadata is rejected before storing any file',async()=>{
+ for(const clip of [{start:-1,end:30},{start:20,end:10},{start:'837',end:867},{start:0,end:0},{}]){
+  const env={STOCK_BUCKET:r2Conditions(new Bucket())};
+  assert.equal((await stockPublishHandler(req(body({clip})),env,ctx)).status,400);
+  assert.equal(env.STOCK_BUCKET.map.size,0);
+ }
+});
