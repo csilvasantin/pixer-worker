@@ -1,3 +1,4 @@
+import {durationSeconds, movieClock} from './import-duration.mjs';
 import {cleanCaptions,captionTags} from './import-captions.mjs';
 import {normalizeClip, sameClip, clipSourceKey} from './import-clip.mjs';
 import { esParaPresentacion, reenviarPresentacion } from './presentacion-forward.mjs';
@@ -158,7 +159,7 @@ function corsHeaders(req) {
 }
 
 // Sello de la versión publicada (norma 07: v.DD.MM.AAAA.rN.HH:MM). Se lee en GET /healthz.
-const WORKER_VERSION = 'v.27.12.2026.r1.18:49';
+const WORKER_VERSION = 'v.27.12.2026.r2.21:47';
 
 function json(body, init = {}) {
   return new Response(JSON.stringify(body), {
@@ -6504,6 +6505,10 @@ export async function stockPublishHandler(req, env, ctx) {
   // la reescribe igualmente, pero así la notificación Telegram y la respuesta
   // del publish ya salen por un dominio no bloqueado.
 
+  const importedVideo = type === 'video' && motor === 'yt-dlp';
+  const measured = importedVideo ? durationSeconds(body.durationSeconds) : null;
+  const clock = importedVideo && !measured && ext === 'mp4' ? movieClock() : null;
+  if (bytes) clock?.push(bytes);
   let assetSize = bytes ? bytes.length : 0;
   const putOptions = {
     httpMetadata: { contentType: finalMime, cacheControl: 'public, max-age=31536000, immutable' },
@@ -6579,6 +6584,7 @@ export async function stockPublishHandler(req, env, ctx) {
       transform(chunk, controller) {
         streamedBytes += chunk.byteLength;
         if (streamedBytes > topeFlujo) throw new Error('stock-source-too-big');
+        clock?.push(chunk);
         controller.enqueue(chunk);
         if (digestWriter) return digestWriter.write(chunk);
       },
@@ -6732,6 +6738,10 @@ export async function stockPublishHandler(req, env, ctx) {
   // máster nuevo trae su propio fotograma y el viejo no debe sobrevivirle.
   if (posterIn) await guardarPosterStock(env, meta, posterIn, { at: body.posterAt });
   if (validacionIn) meta.validacion = validacionIn;
+  // A replaced file cannot inherit a previous file's clock.
+  if (replacing && (importedVideo || existingMeta?.motor === 'yt-dlp')) delete meta.durationSeconds;
+  const playback = measured ?? clock?.seconds();
+  if (playback) meta.durationSeconds = playback;
   // VÍA 1: num AL PUBLICAR (antes nacía sin número hasta el rebuild): max(contador KV, índice)+1.
   if (!(+meta.num > 0)) {
     try {
@@ -6826,7 +6836,7 @@ export async function stockPublishHandler(req, env, ctx) {
     }));
   }
 
-  return json({ ok: true, id, clip:meta.clip||null, captionLanguages:meta.captionLanguages||[], ...(editorProject ? {editorProjectUrl,externalRef:meta.externalRef,versionRoot:meta.versionRoot} : {}), num: meta.num || null, index: indexed.receipt, orientacion: meta.orientacion || null, tags: meta.tags || [], ...(importContext ? {routingSource:meta.routingSource,tagging:meta.tagging} : {}), url: publicUrl, createdAt: meta.createdAt, contentHash,composition:meta.composition||null, poster: meta.poster || null, thumbnail: meta.thumbnail || null, validacion: meta.validacion || null, ...(meta.capsuleSource ? { capsuleSource: meta.capsuleSource, superseded } : {}), ...(replacing ? { replaced: true, reason: decision.reason } : {}) });
+  return json({ ok: true, id, ...(playback ? {durationSeconds:playback} : {}), clip:meta.clip||null, captionLanguages:meta.captionLanguages||[], ...(editorProject ? {editorProjectUrl,externalRef:meta.externalRef,versionRoot:meta.versionRoot} : {}), num: meta.num || null, index: indexed.receipt, orientacion: meta.orientacion || null, tags: meta.tags || [], ...(importContext ? {routingSource:meta.routingSource,tagging:meta.tagging} : {}), url: publicUrl, createdAt: meta.createdAt, contentHash,composition:meta.composition||null, poster: meta.poster || null, thumbnail: meta.thumbnail || null, validacion: meta.validacion || null, ...(meta.capsuleSource ? { capsuleSource: meta.capsuleSource, superseded } : {}), ...(replacing ? { replaced: true, reason: decision.reason } : {}) });
 }
 
 async function stockListFromIndex(env, req, limit) {
