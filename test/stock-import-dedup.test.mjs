@@ -106,3 +106,25 @@ test('invalid clip metadata is rejected before storing any file',async()=>{
   assert.equal(env.STOCK_BUCKET.map.size,0);
  }
 });
+test('edits preserve transitions, languages, served captions and identity',async()=>{
+ const {stockAssetHandler}=await import('../src/index.js');
+ const env={STOCK_BUCKET:r2Conditions(new Bucket())};
+ const segments=[{start:0,end:2},{start:8,end:12}];
+ const en='WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n';
+ const send=async(transition,captions)=>{
+   const response=await stockPublishHandler(req(body({prompt:'https://youtu.be/fixture0001',clip:{segments,transition},tags:['cliente','sin-subtitulos'],captions})),env,ctx);
+   assert.equal(response.status,200);await Promise.all(pending);return response.json();
+ };
+ const a=await send('cut',{}),b=await send('fade',{}),c=await send('fade',{en}),d=await send('fade',{en,es:en});
+ assert.equal(new Set([a.id,b.id,c.id,d.id]).size,4);
+ assert.equal((await send('fade',{en})).id,c.id);
+ assert.deepEqual(c.captionLanguages,['en']);assert.ok(c.tags.includes('subtitles'));assert.ok(!c.tags.includes('subtitulos'));
+ assert.ok(d.tags.includes('subtitulos')&&d.tags.includes('subtitles')&&!d.tags.includes('sin-subtitulos'));
+ for(const [lang,status] of [['en',200],['es',404],['../asset',404]]){
+  const res=await stockAssetHandler(new Request('https://api.admira.store/stock/asset/'+c.id+'?cc='+lang),env,c.id);
+  assert.equal(res.status,status);if(status===200)assert.equal(await res.text(),en);
+ }
+ for(const clip of [{segments,transition:'skip'},{segments:segments.toReversed(),transition:'cut'},{segments,transition:'fade',start:1,end:3}]){
+  assert.equal((await stockPublishHandler(req(body({clip})),env,ctx)).status,400);
+ }
+});

@@ -1,3 +1,7 @@
+# v.27.12.2026.r1.18:49 · Importador 1.0.21
+
+Stock distingue montaje, transición y pistas originales. Guarda WebVTT por idioma, y mantiene fuera del índice los textos de los subtítulos.
+
 # v.27.10.2026.r2.23:49 · Assets PNG + JSON
 
 Optional PNG-bound sprite metadata survives Stock and wallet storage. Verified duplicate conflicts keep existing IDs and placement. Metadata-free legacy files retain behavior. / Datos de sprite ligados al PNG conservados en Stock y monedero; los conflictos no reemplazan IDs ni huella.

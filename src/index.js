@@ -1,3 +1,4 @@
+import {cleanCaptions,captionTags} from './import-captions.mjs';
 import {normalizeClip, sameClip, clipSourceKey} from './import-clip.mjs';
 import { esParaPresentacion, reenviarPresentacion } from './presentacion-forward.mjs';
 import { entrenoStockHandler } from './consejeros-entreno.mjs';
@@ -157,7 +158,7 @@ function corsHeaders(req) {
 }
 
 // Sello de la versión publicada (norma 07: v.DD.MM.AAAA.rN.HH:MM). Se lee en GET /healthz.
-const WORKER_VERSION = 'v.27.10.2026.r2.23:49';
+const WORKER_VERSION = 'v.27.12.2026.r1.18:49';
 
 function json(body, init = {}) {
   return new Response(JSON.stringify(body), {
@@ -5851,7 +5852,7 @@ async function stockHashLookup(env, hash) {
   if (env.SIGNAGE_KV) { try { id = await env.SIGNAGE_KV.get(kvKey); } catch {} }
   if (id) {
     const meta = await stockMetaById(env, id);
-    if (meta && !meta.clip && meta.contentHash === hash) return id;
+    if (meta && !meta.clip && !meta.captionLanguages?.length && meta.contentHash === hash) return id;
     try { await env.SIGNAGE_KV.delete(kvKey); } catch {}
   }
   try {
@@ -5861,10 +5862,10 @@ async function stockHashLookup(env, hash) {
       // El índice puede ir por detrás (se regenera en waitUntil tras cada
       // borrado): un asset recién borrado aún figura. Se comprueba su meta
       // antes de fiarse y de volver a apuntarlo en KV.
-      const hit = (items || []).find(m => m && !m.clip && m.contentHash === hash && m.id);
+      const hit = (items || []).find(m => m && !m.clip && !m.captionLanguages?.length && m.contentHash === hash && m.id);
       if (hit) {
         const meta = await stockMetaById(env, hit.id);
-        if (meta && !meta.clip && meta.contentHash === hash) { await stockRememberHash(env, hash, hit.id); return hit.id; }
+        if (meta && !meta.clip && !meta.captionLanguages?.length && meta.contentHash === hash) { await stockRememberHash(env, hash, hit.id); return hit.id; }
       }
     }
   } catch {}
@@ -6181,6 +6182,13 @@ export async function stockPublishHandler(req, env, ctx) {
   try { body = await req.json(); } catch { return json({ error: 'bad-json' }, { status: 400 }); }
   const { type, motor, prompt, costEst, mime, base64, sourceUrl, thumbnail, comment, title } = body;
   let clip;try{clip=normalizeClip(body.clip);if(clip && (motor!=='yt-dlp'||!['audio','video'].includes(type)||body.externalId))throw Error('invalid-clip');}catch{return json({error:'invalid-clip'},{status:400});}
+  let captions;
+  try {
+    captions=cleanCaptions(body.captions);
+    if(body.captions!=null && (type!=='video'||motor!=='yt-dlp'||body.externalId))throw Error();
+  } catch { return json({error:'invalid-captions'},{status:400}); }
+  const captionLanguages=Object.keys(captions).sort();
+  const hasTracks=captionLanguages.length>0;
   // A preview must never enter the publication/supersede path, even if a caller errs.
   if (body.previewOnly === true) return json({ error: 'preview-cannot-publish' }, { status: 409 });
   let editableCapsula = null, capsulaParent = null;
@@ -6336,10 +6344,11 @@ export async function stockPublishHandler(req, env, ctx) {
   //   un asset con ese hash, se responde reused sin bajar nada.
   // · reciente: mismo title+motor+sourceUrl dentro de la ventana → reused.
   const existingMeta = externalId ? await stockMetaById(env, id) : null;
-  const hashHint = !clip && !spriteIn && !editorProject && !compositionIn && isSha256Hex(body.contentHash) ? body.contentHash : null;
-  const recentInput = clip || externalId || compositionIn || editorProject || spriteIn ? null : recentFingerprintInput({ title, motor, sourceUrl });
+  const hashHint = !hasTracks && !clip && !spriteIn && !editorProject && !compositionIn && isSha256Hex(body.contentHash) ? body.contentHash : null;
+  const recentInput = hasTracks || clip || externalId || compositionIn || editorProject || spriteIn ? null : recentFingerprintInput({ title, motor, sourceUrl });
   let srcKey = null; // clave de origen de importaciones por URL (se calcula más abajo)
   const reusedResponse = async (ownerId, reason, ownerMeta, verifiedContent = false) => {
+    if(hasTracks && !captionLanguages.every(lang=>ownerMeta?.captionLanguages?.includes(lang)))return json({error:'caption-identity-conflict'},{status:409});
     if(!sameClip(clip,ownerMeta?.clip))return json({error:'clip-identity-conflict'},{status:409});
     if(spriteIn){
       if(!verifiedContent||!ownerMeta||JSON.stringify(ownerMeta.fp)!==JSON.stringify(body.fp)||ownerMeta.ph!==body.ph)return json({error:'sprite-placement-conflict',id:ownerId},{status:409});
@@ -6392,7 +6401,7 @@ export async function stockPublishHandler(req, env, ctx) {
     createdAt: (ownerMeta && ownerMeta.createdAt) || null,
     contentHash: (ownerMeta && ownerMeta.contentHash) || null,
     composition:ownerMeta?.composition||null,
-    clip:ownerMeta?.clip||null,
+    clip:ownerMeta?.clip||null, captionLanguages:ownerMeta?.captionLanguages||[],
     tags: ownerMeta?.tags || [], orientacion: ownerMeta?.orientacion || null,
     ...(importContext ? {routingSource:ownerMeta?.routingSource,tagging:ownerMeta?.tagging} : {}),
     ancho: ownerMeta?.ancho || null, alto: ownerMeta?.alto || null,
@@ -6409,13 +6418,14 @@ export async function stockPublishHandler(req, env, ctx) {
   const srcLink = [prompt, sourceUrl].map(v => String(v || '').trim()).find(v => /^https?:\/\//i.test(v)) || '';
   srcKey = (!externalId && !compositionIn && STOCK_URL_IMPORT_MOTORS.includes(String(motor || '')) && srcLink)
     ? await importSourceKeyResolved(srcLink) : null;
-  if(clip && !srcKey)return json({error:'clip-source-required'},{status:400});
+  if((clip||hasTracks) && !srcKey)return json({error:'clip-source-required'},{status:400});
   const mediaVariant = srcKey && ['audio', 'video'].includes(type);
   if (mediaVariant) {
     const legacyKey = srcKey;
     srcKey = clipSourceKey(legacyKey,type,clip);
     const legacy = await stockLiveSourceOwner(env, legacyKey);
-    if (!clip && legacy?.type === type && !legacy.clip) return reusedResponse(legacy.id, 'duplicate_source', legacy);
+    if(hasTracks)srcKey+=':cc:'+captionLanguages.join('-');
+    if (!hasTracks && !clip && legacy?.type === type && !legacy.clip) return reusedResponse(legacy.id, 'duplicate_source', legacy);
   }
   if (srcKey) {
     const srcOwner = await stockLiveSourceOwner(env, srcKey);
@@ -6510,7 +6520,7 @@ export async function stockPublishHandler(req, env, ctx) {
     if (editorProject) { decision = {action:'create'}; return null; }
     // Clips have their own source+media+interval claim. Never put a clip in the
     // whole-file hash index: identical frames at different times have different provenance.
-    if (clip) {
+    if (clip || hasTracks) {
       decision={action:'create'};
       if(!srcKey)return json({error:'clip-source-required'},{status:400});
       const claim=await stockTryClaim(env,await stockClaimKey('src',srcKey),{id,at:new Date().toISOString(),kind:'src',key:srcKey},{aliveOf:srcClaimAlive(env)});
@@ -6651,8 +6661,14 @@ export async function stockPublishHandler(req, env, ctx) {
   // según el formato que pidió; si la validación trae ancho/alto reales del máster, manda la realidad.
   const honestas = etiquetasHonestas(tags, measuredDimensions);
   tags = honestas.tags;
+  if(body.captions!=null)tags=captionTags(tags,captionLanguages);
+  else if(motor==='yt-dlp')tags=tags.filter(t=>!/^#?sin-subt[ií]tulos$/i.test(t));
+  for(const lang of captionLanguages) {
+    await env.STOCK_BUCKET.put(`stock/${id}/cc-${lang}.vtt`,captions[lang],{httpMetadata:{contentType:'text/vtt; charset=utf-8'}});
+  }
 
   let meta = {
+    ...(hasTracks?{captionLanguages}:{}),
     id,
     type,
     motor: String(motor).slice(0, 80),
@@ -6730,7 +6746,7 @@ export async function stockPublishHandler(req, env, ctx) {
   // Índices de dedup. Se ESPERAN (no waitUntil): el doble clic llega en
   // milisegundos y la segunda petición tiene que encontrar ya la marca.
   await Promise.all([
-    editorProject || clip ? Promise.resolve() : stockRememberHash(env, contentHash, id),
+    editorProject || clip || hasTracks ? Promise.resolve() : stockRememberHash(env, contentHash, id),
     stockRememberRecent(env, recentInput, id),
   ]);
 
@@ -6810,7 +6826,7 @@ export async function stockPublishHandler(req, env, ctx) {
     }));
   }
 
-  return json({ ok: true, id, clip:meta.clip||null, ...(editorProject ? {editorProjectUrl,externalRef:meta.externalRef,versionRoot:meta.versionRoot} : {}), num: meta.num || null, index: indexed.receipt, orientacion: meta.orientacion || null, tags: meta.tags || [], ...(importContext ? {routingSource:meta.routingSource,tagging:meta.tagging} : {}), url: publicUrl, createdAt: meta.createdAt, contentHash,composition:meta.composition||null, poster: meta.poster || null, thumbnail: meta.thumbnail || null, validacion: meta.validacion || null, ...(meta.capsuleSource ? { capsuleSource: meta.capsuleSource, superseded } : {}), ...(replacing ? { replaced: true, reason: decision.reason } : {}) });
+  return json({ ok: true, id, clip:meta.clip||null, captionLanguages:meta.captionLanguages||[], ...(editorProject ? {editorProjectUrl,externalRef:meta.externalRef,versionRoot:meta.versionRoot} : {}), num: meta.num || null, index: indexed.receipt, orientacion: meta.orientacion || null, tags: meta.tags || [], ...(importContext ? {routingSource:meta.routingSource,tagging:meta.tagging} : {}), url: publicUrl, createdAt: meta.createdAt, contentHash,composition:meta.composition||null, poster: meta.poster || null, thumbnail: meta.thumbnail || null, validacion: meta.validacion || null, ...(meta.capsuleSource ? { capsuleSource: meta.capsuleSource, superseded } : {}), ...(replacing ? { replaced: true, reason: decision.reason } : {}) });
 }
 
 async function stockListFromIndex(env, req, limit) {
@@ -6953,6 +6969,8 @@ async function stockReassetHandler(req, env, ctx) {
     customMetadata: { motor: meta.motor || '', type: meta.type || 'furni', id },
   });
   if (meta.assetKey && meta.assetKey !== newAssetKey) { try { await env.STOCK_BUCKET.delete(meta.assetKey); } catch {} }
+  for(const lang of meta.captionLanguages||[])if(/^[a-z]{2,3}$/.test(lang))await env.STOCK_BUCKET.delete(`stock/${id}/cc-${lang}.vtt`);
+  if(meta.captionLanguages){delete meta.captionLanguages;meta.tags=captionTags(meta.tags,[]);}
   meta.assetKey = newAssetKey; meta.mime = mime; meta.ext = ext; meta.size = bytes.length;
   meta.contentHash=contentHash;meta.sprite=spriteNext;
   meta.composition=null; // A replaced raster cannot retain the old binary's exact-copy declaration.
@@ -7377,6 +7395,7 @@ async function stockDeleteHandler(req, env, ctx, id) {
   const keysToDelete = [metaKey];
   if (meta?.editorProjectUrl) keysToDelete.push(`stock/${id}/editor-project.json`);
   if (meta && meta.assetKey) keysToDelete.push(meta.assetKey);
+  for(const lang of meta?.captionLanguages||[])if(/^[a-z]{2,3}$/.test(lang)) keysToDelete.push(`stock/${id}/cc-${lang}.vtt`);
 
   // Limpieza defensiva: lista el prefijo stock/{id}/ por si quedan huérfanos.
   try {
@@ -7397,7 +7416,7 @@ async function stockDeleteHandler(req, env, ctx, id) {
   return json({ ok: true, id, deleted: keysToDelete.length });
 }
 
-async function stockAssetHandler(req, env, id) {
+export async function stockAssetHandler(req, env, id) {
   if (!env.STOCK_BUCKET) return new Response('r2-not-bound', { status: 500 });
   if (!/^[A-Za-z0-9-]+$/.test(id)) return new Response('bad-id', { status: 400 });
 
@@ -7406,6 +7425,12 @@ async function stockAssetHandler(req, env, id) {
   let meta;
   try { meta = await metaObj.json(); } catch { return new Response('bad-meta', { status: 500 }); }
 
+  const cc = new URL(req.url).searchParams.get('cc');
+  if(cc!==null){
+    if(!/^[a-z]{2,3}$/.test(cc)||!meta.captionLanguages?.includes(cc))return new Response('no-track',{status:404});
+    const track=await env.STOCK_BUCKET.get(`stock/${id}/cc-${cc}.vtt`);
+    return track ? new Response(track.body,{headers:{'Content-Type':'text/vtt; charset=utf-8','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':'*','Cache-Control':'public, max-age=3600'}}):new Response('no-track',{status:404});
+  }
   const range = req.headers.get('Range') || undefined;
   const obj = range
     ? await env.STOCK_BUCKET.get(meta.assetKey, { range: parseRange(range, meta.size) })
