@@ -419,3 +419,31 @@ test('el cron de cada 10 min lanza el barrido de uploads/', async () => {
   await Promise.all(pendientes);
   assert.equal(env.STOCK_BUCKET.store.has('uploads/viejo-cccccc.mp4'), false);
 });
+
+test('vídeo importado conserva los segundos en respuesta, ficha e índice con ambas vías de subida', async () => {
+  const bytes = Buffer.alloc(128);
+  bytes.writeUInt32BE(bytes.length);
+  bytes.write('moov',4);
+  bytes.writeUInt32BE(bytes.length - 8,8);
+  bytes.write('mvhd',12);
+  bytes.writeUInt32BE(1000,28);
+  bytes.writeUInt32BE(37175,32);
+  for (const staged of [false,true]) for (const durationSeconds of [undefined, -7, 33.27399]) {
+    const {env,ctx,drenar} = entorno();
+    const media = staged ? {r2Staged:(await subirPorPartes(env,ctx,bytes)).ini.key} : {base64:bytes.toString('base64')};
+    const request = postJSON('/stock/publish', {
+      ...media,type:'video',mime:'video/mp4',motor:'yt-dlp',durationSeconds,
+      prompt:'https://www.youtube.com/shorts/mockvideo01?feature=share',title:'Short de prueba'
+    });
+    const result = await (await worker.fetch(request,env,ctx)).json();
+    assert.equal(result.ok,true,JSON.stringify(result));
+    await drenar();
+    const read = key => JSON.parse(new TextDecoder().decode(env.STOCK_BUCKET.store.get(key).bytes));
+    const meta = read(`stock/${result.id}/meta.json`);
+    const index = read('stock/index.json').items;
+    assert.equal(index.length,1);
+    for (const item of [result,meta,index[0]]) {
+      assert.equal(item.durationSeconds,durationSeconds > 0 ? 33.274 : 37.175);
+    }
+  }
+});
