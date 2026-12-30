@@ -79,6 +79,7 @@ import {
 } from './stock-poster.mjs';
 import { CAPSULA_MAX_BYTES, validateEditableCapsula, boundedJson, capsuleWriteAuthorized, stockCapsulaHandler, capsulaLegacyGuion, capsulePreviewKey, capsuleHttps, CAPSULA_REVIEW_PREFIX, capsuleReviewKey, capsuleReviewJobs } from './stock-capsula-editor.mjs';
 import { parseImportFlags, buildCapsulaEncargo } from './telegram-capsula.mjs';
+import { processTelegramEmailIdea, PRIVATE_EMAIL_PREFIX } from './telegram-idea-email.mjs';
 import { CAPSULA_URL_JOB_PREFIX, CAPSULA_URL_TAGS, capsulaUrlKind, capsulaUrlRef, capsulaUrlJobKey, capsulaUrlPrompt, normalizeCapsulaGuion, CAPSULA_BOT, capsulaUrlExisting, capsulaUrlStatus, sanitizeCapsuleSource, capsulaSuperseded, campanaUrlPrompt, normalizeCampanaBorrador } from './capsula-url.mjs';
 import { LIMITES, esErrorLimite, respuestaLimite, conLimite, fetchConLimite, pedirConLimite, crearPresupuesto, conReintentos } from './fetch-limite.mjs';
 // ▤ Creación de Xpacios · «Con foto o vídeo» (DCL-ddf3203078fe9471f3796130): POST /xpacio/estimar.
@@ -4191,6 +4192,39 @@ async function handleTelegramAttachment(env, ctx, req, chatId, msg, media) {
                 mp4:'video/mp4', mov:'video/quicktime', webm:'video/webm',
                 mp3:'audio/mpeg', ogg:'audio/ogg', oga:'audio/ogg', wav:'audio/wav' })[ext] || mime || 'application/octet-stream';
     }
+    // Capturas de email enviadas a @AdmiraXPBot → análisis de consejero + Idea privada en Stock.
+    if (media.kind === 'image' && !flags.capsula) {
+      try {
+        const ideaRes = await processTelegramEmailIdea(env, req, {
+          bytes, mime, caption: (msg.caption || '').trim(),
+          nextNumFn: async () => {
+            const kvLast = env.SIGNAGE_KV ? await env.SIGNAGE_KV.get(NUM_KV_KEY) : null;
+            const n = siguienteNum(await gridReadStockIndex(env), kvLast);
+            if (env.SIGNAGE_KV) await env.SIGNAGE_KV.put(NUM_KV_KEY, String(n));
+            return n;
+          },
+          upsertIndexFn: async (meta, projectFn) => {
+            const indexed = await persistPublishedStockIndex(env, meta, ctx);
+            if (!indexed.ok) throw new Error('stock_index_update_failed');
+          },
+          stockIndexItemFn: stockIndexItem,
+        });
+        if (ideaRes && ideaRes.isEmail) {
+          const destino = await tgChatDeAvisos(env, chatId);
+          await tgSend(env, destino, [
+            `💡 <b>Nueva Idea desde email · Stock #${ideaRes.num}</b>`,
+            `👤 <b>Consejero:</b> ${escHtml(ideaRes.consejero.persona)} (${escHtml(ideaRes.asignacion.criterio === 'tema' ? 'mejor encaje temático' : 'menor carga actual')})`,
+            `🧭 <i>${escHtml(ideaRes.asignacion.motivoAsignacion)}</i>`,
+            `📌 <b>${escHtml(ideaRes.idea.titulo)}</b>`,
+            `🔒 Vista previa redactada en Stock · pantalla completa protegida con contraseña de Telegram.`,
+            `👉 ${ideaRes.stockUrl}`,
+          ].join('\n'));
+          return;
+        }
+      } catch (eIdea) {
+        console.warn('[tg-idea-email] fallo detectando/procesando email, sigo como imagen normal: ' + String(eIdea).slice(0, 200));
+      }
+    }
     const pubReq = new Request(new URL('/stock/publish', req.url).toString(), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: media.kind, motor: 'Telegram Import', base64: bytesToB64(bytes), mime, comment: caption, title: caption ? caption.slice(0, 80) : null }),
@@ -4228,6 +4262,7 @@ function telegramHelpText(env) {
     '',
     '<b>Qué puedes escribirle</b>',
     '• Pega una URL (YouTube, TikTok, LinkedIn, imagen…) o manda una foto/vídeo → lo importa al Stock de pixeria.com.',
+    '• Manda una captura de email (o añade #idea) → el consejero más adecuado (o el de menos carga) la analiza y la guarda en Stock › Ideas con privacidad.',
     '• Añade #capsula tras la URL → además encola una cápsula de conocimiento (auto-aprobada); #formato → cápsula en vertical y horizontal.',
     '• /avisosaqui → los avisos de publicación en Stock llegan a este chat · /avisosdonde → dónde van ahora.',
     '• /help → este mensaje.',
@@ -7102,7 +7137,8 @@ const STOCK_PUBLIC_R2 = 'https://stock.admira.store';
 const STOCK_PUBLIC_R2_ANTIGUO = 'https://pub-bf043a4daa3b43b7a0b769617729d074.r2.dev';
 
 function stockIndexItem(meta) {
-  return { ...meta, poster: posterProyectado(meta, WORKER_PUBLIC_BASE),
+  const { privateEmailKey: _pk, ...safeMeta } = meta || {};
+  return { ...safeMeta, poster: posterProyectado(meta, WORKER_PUBLIC_BASE),
     url: meta.assetKey ? `${STOCK_PUBLIC_R2}/${meta.assetKey}?v=${meta.size || 0}` : meta.url,
     thumbnail: (typeof meta.thumbnail === 'string' && meta.thumbnail.startsWith(STOCK_PUBLIC_R2_ANTIGUO)) ? STOCK_PUBLIC_R2 + meta.thumbnail.slice(STOCK_PUBLIC_R2_ANTIGUO.length) : meta.thumbnail };
 }
@@ -9299,6 +9335,61 @@ export default {
         res = await notifyHandler(req, env, ctx);
       } else if (path === '/telegram/webhook' && req.method === 'POST') {
         res = await telegramWebhookHandler(req, env, ctx);
+      } else if (path === '/telegram/idea-email-intake' && req.method === 'POST') {
+        const key = req.headers.get('X-Notify-Key') || '';
+        if (!key || !env.NOTIFY_KEY || !(await stockIngestAuthorized(key, env.NOTIFY_KEY))) {
+          res = json({ ok: false, error: 'unauthorized' }, { status: 401 });
+        } else {
+          let b = null;
+          try { b = await req.json(); } catch { b = null; }
+          if (!b || typeof b.base64 !== 'string' || !b.base64.trim()) {
+            res = json({ ok: false, error: 'missing-base64' }, { status: 400 });
+          } else {
+            const rawBytes = b64ToBytes(b.base64.trim());
+            const mimeIn = String(b.mime || 'image/png');
+            const ideaRes = await processTelegramEmailIdea(env, req, {
+              bytes: rawBytes, mime: mimeIn, base64: b.base64.trim(), caption: String(b.caption || ''),
+              nextNumFn: async () => {
+                const kvLast = env.SIGNAGE_KV ? await env.SIGNAGE_KV.get(NUM_KV_KEY) : null;
+                const n = siguienteNum(await gridReadStockIndex(env), kvLast);
+                if (env.SIGNAGE_KV) await env.SIGNAGE_KV.put(NUM_KV_KEY, String(n));
+                return n;
+              },
+              upsertIndexFn: async (meta) => {
+                const indexed = await persistPublishedStockIndex(env, meta, ctx);
+                if (!indexed.ok) throw new Error('stock_index_update_failed');
+              },
+              stockIndexItemFn: stockIndexItem,
+            });
+            res = json({ ok: true, ...ideaRes }, { status: ideaRes.isEmail ? 201 : 200 });
+          }
+        }
+      } else if (/^\/stock\/idea-email\/[A-Za-z0-9_-]{6,80}$/.test(path) && req.method === 'GET') {
+        const key = req.headers.get('X-Notify-Key') || '';
+        if (!key || !env.NOTIFY_KEY || !(await stockIngestAuthorized(key, env.NOTIFY_KEY))) {
+          res = json({ ok: false, error: 'unauthorized' }, { status: 401 });
+        } else {
+          const itemId = path.slice('/stock/idea-email/'.length);
+          const meta = await stockMetaById(env, itemId);
+          const pk = meta && typeof meta.privateEmailKey === 'string' ? meta.privateEmailKey : '';
+          if (!meta || !pk.startsWith(PRIVATE_EMAIL_PREFIX)) {
+            res = json({ ok: false, error: 'not-found' }, { status: 404 });
+          } else {
+            const obj = await env.STOCK_BUCKET.get(pk);
+            if (!obj) {
+              res = json({ ok: false, error: 'missing-blob' }, { status: 404 });
+            } else {
+              res = new Response(obj.body, {
+                status: 200,
+                headers: {
+                  'Content-Type': meta.privateEmailMime || (obj.httpMetadata && obj.httpMetadata.contentType) || 'image/png',
+                  'Cache-Control': 'private, no-store',
+                  'X-Content-Type-Options': 'nosniff',
+                },
+              });
+            }
+          }
+        }
       } else if (path === '/telegram/setup' && req.method === 'GET') {
         res = await telegramSetupHandler(req, env, url);
       } else if (path === '/stock/publish' && req.method === 'POST') {
