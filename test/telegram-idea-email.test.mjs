@@ -104,6 +104,8 @@ test('processTelegramEmailIdea stores raw screenshot under private/ and redacted
 
   assert.equal(res.isEmail, true);
   assert.equal(res.num, 3320);
+  assert.equal(res.idea.origen, 'imagen');
+  assert.equal(indexedMeta.idea.origen, 'imagen');
   assert.equal(res.consejero.id, 'musk');
   assert.ok(indexedMeta.privateEmailKey.startsWith(PRIVATE_EMAIL_PREFIX));
   assert.ok(r2.has(indexedMeta.privateEmailKey));
