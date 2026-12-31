@@ -46,6 +46,9 @@ service = "omnipublicity-api"
 # 14-oct-2026 (Neo, OK de Carlos: «no se puede parar»): el general llegó a 22.000/22.000
 # y /signage/now dejó de guardar el estado de todos los players. Subido a 30.000 mientras
 # se lleva el estado de las pantallas a un Durable Object (KV no es para un latido).
+[ai]
+binding = "AI"
+
 [vars]
 KV_DAILY_WRITE_CAP = "60000"
 KV_CRITICAL_DAILY_WRITE_CAP = "10000"

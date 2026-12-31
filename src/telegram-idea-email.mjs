@@ -1,3 +1,4 @@
+import { workersAI } from './ideaia-fallback.mjs';
 // Capturas de email enviadas por Telegram (@AdmiraXPBot) → Idea de consejero en Stock de admira.studio.
 // Carlos (30-dic-2026 13:13): «yo subo por pixeria de Telegram algo como esto y el consejero más adecuado
 // o el que tenga menos trabajo, la analiza y propone como cualquier idea y guardamos la idea en Stock de
@@ -217,23 +218,33 @@ ${councillorsList}
 Responde SOLO JSON válido con las claves:
 {"esEmail":boolean,"confianza":number,"remitente":string,"remitenteEmail":string,"empresa":string,"asunto":string,"fecha":string,"cuerpo":string,"resumenEmail":string,"tema":string,"consejeroSugerido":string,"afinidadTema":number,"motivoTema":string}`;
 
-  const r = await fetchImpl('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
-    method: 'POST',
-    headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{
-        parts: [
-          { text: prompt },
-          { inline_data: { mime_type: mime || 'image/png', data: base64 } },
-        ],
-      }],
-      generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
-    }),
-    signal: AbortSignal.timeout(25000),
-  });
-  if (!r.ok) throw new Error(`gemini-vision-${r.status}`);
-  const d = await r.json();
-  const txt = d?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+  let txt = '{}';
+  let detected;
+  try {
+    const r = await fetchImpl('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
+      method: 'POST',
+      headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: prompt },
+            { inline_data: { mime_type: mime || 'image/png', data: base64 } },
+          ],
+        }],
+        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+      }),
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!r.ok) throw new Error(`gemini-vision-${r.status}`);
+    const d = await r.json();
+    txt = d?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    if (env.AI) JSON.parse(txt);
+  } catch (e) {
+    if (!env.AI) throw e;
+    detected = await workersAI(env, prompt, [{ inline_data: { mime_type: mime || 'image/png', data: base64 } }],
+      x => x && typeof x.esEmail === 'boolean');
+    txt = JSON.stringify(detected);
+  }
   let parsed = {};
   try { parsed = JSON.parse(txt); } catch { parsed = {}; }
   const esEmail = Boolean(parsed.esEmail) || forced;
@@ -331,9 +342,15 @@ Devuelve SOLO JSON válido:
       }),
       signal: AbortSignal.timeout(25000),
     });
-    if (!r.ok) return fallback;
-    const d = await r.json();
-    const parsed = JSON.parse(d?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+    let parsed;
+    try {
+      if (!r.ok) throw new Error('gemini-email-' + r.status);
+      const d = await r.json();
+      parsed = JSON.parse(d?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+    } catch (e) {
+      if (!env.AI) return fallback;
+      parsed = await workersAI(env, prompt, [], x => x && typeof x === 'object' && Boolean(x.titulo));
+    }
     const agente = ['trinity', 'neo', 'morfeo', 'oraculo'].includes(norm(parsed?.primerEncargo?.agente))
       ? norm(parsed.primerEncargo.agente) : 'trinity';
     const eqRaw = norm(parsed?.primerEncargo?.equipo).replace(/ /g, '');
@@ -366,6 +383,13 @@ Devuelve SOLO JSON válido:
       })) : fallback.acciones,
     };
   } catch {
+    if (env.AI) {
+      try {
+        // Se genera en el cron con el consejero ya asignado; no se publica la captura privada.
+        const parsed = await workersAI(env, prompt, [], x => x && typeof x === 'object' && Boolean(x.titulo));
+        return { ...fallback, ...Object.fromEntries(['titulo', 'lema', 'resumen', 'adaptacion'].filter(k => typeof parsed[k] === 'string').map(k => [k, cleanText(parsed[k], 1000)])) };
+      } catch { /* conserva el respaldo */ }
+    }
     return fallback;
   }
 }
