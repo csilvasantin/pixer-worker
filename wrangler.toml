@@ -21,6 +21,11 @@ crons = ["*/10 * * * *", "*/2 * * * *"]
 binding = "SIGNAGE_KV"
 id = "013098f4df534234994ae04b8c1929a5"
 
+# Ideas de los consejeros de admira.live: KV privado compartido (#ideaIA desde Telegram).
+[[kv_namespaces]]
+binding = "RECORTE_KV"
+id = "b4e1f04648ea4c9ea70c7bee4d946713"
+
 # R2 para Stock público (blobs de audio/música/imágenes/video)
 # Crear con: npx wrangler r2 bucket create pixer-stock
 [[r2_buckets]]

@@ -80,6 +80,7 @@ import {
 import { CAPSULA_MAX_BYTES, validateEditableCapsula, boundedJson, capsuleWriteAuthorized, stockCapsulaHandler, capsulaLegacyGuion, capsulePreviewKey, capsuleHttps, CAPSULA_REVIEW_PREFIX, capsuleReviewKey, capsuleReviewJobs } from './stock-capsula-editor.mjs';
 import { parseImportFlags, buildCapsulaEncargo } from './telegram-capsula.mjs';
 import { processTelegramEmailIdea, PRIVATE_EMAIL_PREFIX } from './telegram-idea-email.mjs';
+import { runIdeaIA, queueExistingIdeaIA, fromTelegram } from './telegram-ideaia.mjs';
 import { CAPSULA_URL_JOB_PREFIX, CAPSULA_URL_TAGS, capsulaUrlKind, capsulaUrlRef, capsulaUrlJobKey, capsulaUrlPrompt, normalizeCapsulaGuion, CAPSULA_BOT, capsulaUrlExisting, capsulaUrlStatus, sanitizeCapsuleSource, capsulaSuperseded, campanaUrlPrompt, normalizeCampanaBorrador } from './capsula-url.mjs';
 import { LIMITES, esErrorLimite, respuestaLimite, conLimite, fetchConLimite, pedirConLimite, crearPresupuesto, conReintentos } from './fetch-limite.mjs';
 // ▤ Creación de Xpacios · «Con foto o vídeo» (DCL-ddf3203078fe9471f3796130): POST /xpacio/estimar.
@@ -4275,7 +4276,7 @@ function telegramHelpText(env) {
 // Dedup previo de una importación por URL desde Telegram. Devuelve
 // { handled:true } si ya existe o ya se está importando (y avisa), o
 // { handled:false, release } con la reserva tomada para esta importación.
-async function tgImportDedup(env, chatId, link) {
+async function tgImportDedup(env, chatId, link, ideaCtx = null, ideaComment = null) {
   const srcKey = await importSourceKeyResolved(link).catch(() => null);
   if (!srcKey || !env.STOCK_BUCKET) return { handled: false, release: async () => {} };
   let owner = await stockLiveSourceOwner(env, srcKey) || await stockLiveSourceOwner(env, srcKey + ':video') || await stockLiveSourceOwner(env, srcKey + ':audio');
@@ -4297,6 +4298,7 @@ async function tgImportDedup(env, chatId, link) {
   if (owner) {
     const num = owner.num ? `#${owner.num}` : `<code>${escHtml(owner.id)}</code>`;
     console.log(JSON.stringify({ message: 'tg import dedup: ya existe', srcKey, id: owner.id, num: owner.num || null }));
+    if (ideaComment) await queueExistingIdeaIA(env, ideaCtx, owner, ideaComment);
     await tgSend(env, chatId, `♻️ Ya existe ${num} en Stock: no lo vuelvo a importar.\n<code>${escHtml(link)}</code>${owner.url ? `\n<a href="${escHtml(owner.url)}">Verlo en Stock</a>` : ''}`);
     return { handled: true, existing: owner };
   }
@@ -4762,7 +4764,7 @@ async function telegramWebhookHandler(req, env, ctx) {
 
   if (isImage) {
     ctx.waitUntil((async () => {
-      const dd = await tgImportDedup(env, chatId, link);
+      const dd = await tgImportDedup(env, chatId, link, ctx, comment);
       if (dd.handled) { if (dd.existing) await tgEncolarCapsula(env, req, chatId, link, flags, { orientacion: dd.existing.orientacion }); return; }
       try {
       await tgSend(env, chatId, `📥 Importando imagen 🖼️ de <b>${escHtml(host)}</b>…\n<code>${escHtml(link)}</code>\n<i>te aviso al publicar en Stock.</i>`);
@@ -4793,7 +4795,7 @@ async function telegramWebhookHandler(req, env, ctx) {
 
   const fmt = /\b(audio|mp3)\b/i.test(text) ? 'audio' : 'video';
   ctx.waitUntil((async () => {
-    const dd = await tgImportDedup(env, chatId, link);
+    const dd = await tgImportDedup(env, chatId, link, ctx, comment);
     if (dd.handled) { if (dd.existing) await tgEncolarCapsula(env, req, chatId, link, flags, { orientacion: dd.existing.orientacion }); return; }
     try {
     // Se guarda el id de ESTE mensaje: es el que se irá reescribiendo con el progreso y,
@@ -6430,6 +6432,7 @@ export async function stockPublishHandler(req, env, ctx) {
     }
     const indexed = await persistPublishedStockIndex(env, ownerMeta || await stockMetaById(env, ownerId), ctx);
     if (!indexed.ok) return json({ ok: false, error: 'stock_index_update_failed', assetPublished: true, retryable: true, id: ownerId }, { status: 503 });
+    if (fromTelegram({ motor, costEst }) && ownerId) await queueExistingIdeaIA(env, ctx, ownerMeta || { id: ownerId }, comment || '');
     return json({
     ok: true, reused: true, reason, id: ownerId, num: ownerMeta?.num || null,
     index: indexed.receipt,
@@ -9030,6 +9033,7 @@ export default {
         .catch(() => console.warn('notification-aggregator-flush-failed')));
     }
     if (event && event.cron === '*/2 * * * *') {
+      if (env.RECORTE_KV) ctx.waitUntil(runIdeaIA(env).catch(e => console.warn('[ideaia-telegram] cron: ' + String(e?.message || e).slice(0, 160))));
       ctx.waitUntil(recoverMedia(env,ctx));
       ctx.waitUntil(capsulasEnVuelo(env));
       ctx.waitUntil(tgEntregarPendientes(env));
@@ -9335,6 +9339,20 @@ export default {
         res = await notifyHandler(req, env, ctx);
       } else if (path === '/telegram/webhook' && req.method === 'POST') {
         res = await telegramWebhookHandler(req, env, ctx);
+      } else if (path === '/telegram/ideaia-process' && req.method === 'POST') {
+        const key = req.headers.get('X-Notify-Key') || '';
+        if (!key || !env.NOTIFY_KEY || !(await stockIngestAuthorized(key, env.NOTIFY_KEY))) {
+          res = json({ ok: false, error: 'unauthorized' }, { status: 401 });
+        } else {
+          const b = await req.json().catch(() => ({}));
+          const only = typeof b?.id === 'string' && /^[A-Za-z0-9-]{4,80}$/.test(b.id) ? b.id : undefined;
+          try {
+            const r = await runIdeaIA(env, { only, max: only ? 1 : 3, force: true });
+            res = json(r, { status: r.ok ? 200 : 503 });
+          } catch (e) {
+            res = json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
+          }
+        }
       } else if (path === '/telegram/idea-email-intake' && req.method === 'POST') {
         const key = req.headers.get('X-Notify-Key') || '';
         if (!key || !env.NOTIFY_KEY || !(await stockIngestAuthorized(key, env.NOTIFY_KEY))) {
