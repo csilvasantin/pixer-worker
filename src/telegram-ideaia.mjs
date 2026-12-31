@@ -4,6 +4,7 @@
 // o bajo private/, que no se sirve públicamente.
 import { COUNCILLORS, findCouncillor, chooseCouncillor, diaMadrid } from './telegram-idea-email.mjs';
 import { buildIdeaPdf, toBase64 } from './ideaia-pdf.mjs';
+import { fallbackAsk } from './ideaia-fallback.mjs';
 
 export const IDEAIA_SINCE = Date.parse('2026-12-30T23:00:00Z'); // 31-dic-2026 00:00, Madrid
 const KV_IDEAS = 'ideas-consejeros:v1';
@@ -268,6 +269,10 @@ async function gather(env, m, queued, fetchImpl) {
   text.push('Tipo: ' + (email ? 'captura de correo privado' : m.type || 'contenido'));
   if (email) {
     text.push('Resumen privado: ' + scrub(m.idea?.original?.texto || m.comment || '', 1000));
+    if (String(m.privateEmailKey || '').startsWith('private/')) {
+      const p = await inlineObject(env.STOCK_BUCKET, m.privateEmailKey, m.privateEmailMime || 'image/png');
+      if (p) parts.push(p);
+    }
   } else {
     text.push('Título: ' + clean(m.title, 300));
     const comment = [...new Set([m.comment, queued?.comment].filter(Boolean))].join(' · ');
@@ -280,7 +285,7 @@ async function gather(env, m, queued, fetchImpl) {
     if (m.assetKey && mime) {
       const p = await inlineObject(env.STOCK_BUCKET, m.assetKey, mime);
       if (p) parts.push(p);
-      else if (env.GEMINI_API_KEY) {
+      else if (env.GEMINI_API_KEY && !(geminiDown.get(env) > Date.now())) {
         try {
           uploaded = await uploadLarge(env, m.assetKey, mime, fetchImpl);
           if (uploaded) parts.push({ file_data: { mime_type: mime, file_uri: uploaded.uri } });
@@ -314,9 +319,10 @@ function parseJson(text) {
     throw new Error('ia-json-invalido');
   }
 }
-async function ask(env, prompt, parts, fetchImpl, validate) {
-  let last = new Error('ia-no-configurada');
-  if (env.GEMINI_API_KEY) {
+const geminiDown = new WeakMap();
+async function ask(env, prompt, parts, fetchImpl, validate, context) {
+  const errors = [];
+  if (env.GEMINI_API_KEY && !context?.disabled?.has('gemini') && !(geminiDown.get(env) > Date.now())) {
     for (const model of MODELS) {
       try {
         const r = await fetchImpl('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
@@ -328,30 +334,25 @@ async function ask(env, prompt, parts, fetchImpl, validate) {
           }),
           signal: AbortSignal.timeout(90000),
         });
-        if (!r.ok) throw new Error('gemini-' + r.status);
+        if (!r.ok) {
+          if ([401, 402, 403].includes(r.status)) {
+            geminiDown.set(env, Date.now() + 10 * 60 * 1000);
+          }
+          throw new Error('gemini-' + r.status);
+        }
         const d = await r.json();
         const out = (d?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
         const parsed = parseJson(out);
         if (!validate(parsed)) throw new Error('ia-respuesta-incompleta');
         return parsed;
-      } catch (e) { last = e; logError(e); }
+      } catch (e) {
+        errors.push(String(e?.message || e).slice(0, 120));
+        logError(e);
+        if (geminiDown.get(env) > Date.now()) break;
+      }
     }
   }
-  // Respaldo textual si Gemini no está disponible y ya existe descripción del contenido.
-  if (env.OPENROUTER_KEY && !parts.length) {
-    const r = await fetchImpl('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + env.OPENROUTER_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'google/gemini-2.5-flash', messages: [{ role: 'user', content: prompt }], response_format: { type: 'json_object' } }),
-      signal: AbortSignal.timeout(60000),
-    });
-    if (r.ok) {
-      const d = await r.json();
-      const parsed = parseJson(d?.choices?.[0]?.message?.content);
-      if (validate(parsed)) return parsed;
-    }
-  }
-  throw last;
+  return fallbackAsk(env, prompt, parts, fetchImpl, validate, errors, context);
 }
 
 async function workloads(fetchImpl) {
@@ -392,6 +393,7 @@ function workday(day) {
 }
 async function generate(env, m, queued, now, fetchImpl, dia) {
   const g = await gather(env, m, queued, fetchImpl);
+  const context = { m, privado: isPrivateEmail(m), disabled: new Set() };
   try {
     const list = COUNCILLORS.map(c => '- ' + c.persona + ': ' + c.especialidad).join('\n');
     const analysis = await ask(env, [
@@ -403,7 +405,7 @@ async function generate(env, m, queued, now, fetchImpl, dia) {
       'Indica esEmail=true únicamente si la pieza es o contiene un correo electrónico privado.',
       'Devuelve SOLO JSON:',
       '{"titulo":"título de la fuente","canal":"autor o sitio","texto":"descripción objetiva en español, 2-4 frases, sin inventar","esEmail":false,"consejeroSugerido":"...","afinidadTema":0.8,"motivoTema":"una frase"}',
-    ].join('\n'), g.parts, fetchImpl, a => a && clean(a.texto).length >= 10);
+    ].join('\n'), g.parts, fetchImpl, a => a && clean(a.texto).length >= 10, context);
 
     const privado = isPrivateEmail(m) || analysis.esEmail === true;
     const cargas = await workloads(fetchImpl);
@@ -424,7 +426,7 @@ async function generate(env, m, queued, now, fetchImpl, dia) {
       '{"titulo":"título corto","lema":"una línea","resumen":"resumen hablado, máximo 380 caracteres","adaptacion":"cómo se adapta y qué aporta a AdmiraNeXT, 2-4 frases",',
       '"plan":[{"accion":"...","pata":"...","responsable":"Neo (AdmiraNeXT04)","desde":"' + fechas[0] + '","hasta":"' + fechas[1] + '","hechoCuando":"..."}],',
       '"primerEncargo":{"agente":"neo","equipo":"admiranext04","entrega":"cli","pata":"...","desde":"' + fechas[0] + '","hasta":"' + fechas[1] + '","texto":"primer encargo concreto","hechoCuando":"..."}}',
-    ].join('\n'), [], fetchImpl, x => x && clean(x.titulo) && clean(x.resumen).length >= 20 && clean(x.adaptacion) && clean(x.primerEncargo?.texto) && Array.isArray(x.plan) && x.plan.length > 0);
+    ].join('\n'), [], fetchImpl, x => x && clean(x.titulo) && clean(x.resumen).length >= 20 && clean(x.adaptacion) && clean(x.primerEncargo?.texto) && Array.isArray(x.plan) && x.plan.length > 0, { disabled: context.disabled, m: null });
 
     const pe = p.primerEncargo || {};
     const norm = v => clean(v).toLowerCase().replace(/\s+/g, '');
@@ -560,7 +562,8 @@ export async function runIdeaIA(env, opts = {}) {
       }
       const stateKey = ROOT + 'state/' + candidate.id + '.json';
       const prev = await getJson(bucket, stateKey);
-      if (!opts.force && prev?.nextTry && prev.nextTry > clock()) continue;
+      const legacyAiError = prev?.status === 'error' && /^gemini-/.test(String(prev.error || '')) && !prev.respaldo;
+      if (!opts.force && !legacyAiError && prev?.nextTry && prev.nextTry > clock()) continue;
       if (procesados >= max || clock() - started > 6 * 60 * 1000) break;
       if (!(await renew(bucket, owner, clock()))) throw new Error('bloqueo-perdido');
 
@@ -622,7 +625,7 @@ export async function runIdeaIA(env, opts = {}) {
       } catch (e) {
         const attempts = Number(prev?.attempts || 0) + 1;
         const delay = Math.min(60, 2 ** Math.min(attempts, 6)) * 60 * 1000;
-        await putJson(bucket, stateKey, { status: 'error', attempts, error: clean(e?.message || e, 200), nextTry: clock() + delay, at: new Date(clock()).toISOString() });
+        await putJson(bucket, stateKey, { status: 'error', respaldo: 2, attempts, error: clean(e?.message || e, 200), nextTry: clock() + delay, at: new Date(clock()).toISOString() });
         resultados.push({ id: m.id, pieza: Number(m.num) || null, estado: 'error', error: clean(e?.message || e, 200) });
         logError(e);
       }
