@@ -2,7 +2,12 @@ import {WorkerEntrypoint} from 'cloudflare:workers';
 import {generateAnnouncement} from './announcement-tts.mjs';
 import {generateAdvertisingImage} from './advertising-image.mjs';
 import {startMedia,getMedia,storedAnnouncement} from './xpace-media.mjs';
-export {default} from './index.js';
+import worker from './index.js';
+import {withPrivateStorage} from './private-storage.mjs';
+export default {
+  fetch(req, env, ctx) { return worker.fetch(req, withPrivateStorage(env), ctx); },
+  scheduled(event, env, ctx) { return worker.scheduled(event, withPrivateStorage(env), ctx); },
+};
 // Cupo atómico de POST /xpacio/estimar (DCL-ddf3203078fe9471f3796130).
 export {XpacioCupo} from './xpacio-cupo-do.mjs';
 export {PresenceClock} from './presence-clock.mjs';
