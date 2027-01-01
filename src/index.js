@@ -1,3 +1,5 @@
+import { isLinkedInLink, resolveLinkedIn, storeLinkedInVideo, linkedInPoster, repairableLinkedInImage } from './linkedin-import.mjs';
+import { hasIdeaIA } from './telegram-ideaia.mjs';
 import {durationSeconds, movieClock} from './import-duration.mjs';
 import {cleanCaptions,captionTags} from './import-captions.mjs';
 import {normalizeClip, sameClip, clipSourceKey} from './import-clip.mjs';
@@ -4276,7 +4278,257 @@ function telegramHelpText(env) {
 // Dedup previo de una importación por URL desde Telegram. Devuelve
 // { handled:true } si ya existe o ya se está importando (y avisa), o
 // { handled:false, release } con la reserva tomada para esta importación.
-async function tgImportDedup(env, chatId, link, ideaCtx = null, ideaComment = null) {
+async function linkedInExisting(env, resolved, link) {
+  const keys = new Set((resolved?.aliases || []).map(a => 'linkedin:' + a.id));
+  const direct = importSourceKey(link);
+  if (direct?.startsWith('linkedin:')) keys.add(direct);
+  for (const key of keys) {
+    const owner = await stockLiveSourceOwner(env, key + ':video') || await stockLiveSourceOwner(env, key);
+    if (owner && owner.type !== 'link') return owner;
+  }
+  const items = await gridReadStockIndex(env);
+  const hit = (items || []).find(m => {
+    if (!m?.id || m.oculto || m.type === 'link' || m.clip || !STOCK_URL_IMPORT_MOTORS.includes(m.motor)) return false;
+    return m.prompt === link || keys.has(importSourceKey(m.prompt)) ||
+      (Array.isArray(m.linkedinIds) && m.linkedinIds.some(id => keys.has('linkedin:' + id)));
+  });
+  if (!hit) return null;
+  const meta = await stockMetaById(env, hit.id);
+  return meta && !meta.oculto ? meta : null;
+}
+
+async function rememberLinkedIn(env, id, resolved) {
+  if (!id || !resolved?.aliases?.length) return;
+  for (const a of resolved.aliases) {
+    for (const key of ['linkedin:' + a.id]) {
+      await stockTryClaim(env, await stockClaimKey('src', key), {
+        id, at: new Date().toISOString(), kind: 'src', key,
+      }, { aliveOf: srcClaimAlive(env) });
+    }
+  }
+  const obj = await env.STOCK_BUCKET.get('stock/' + id + '/meta.json');
+  if (!obj) return;
+  const meta = await obj.json();
+  const ids = [...new Set([...(meta.linkedinIds || []), ...resolved.aliases.map(a => a.id)])];
+  if (JSON.stringify(ids) !== JSON.stringify(meta.linkedinIds || [])) {
+    meta.linkedinIds = ids;
+    const saved = await env.STOCK_BUCKET.put('stock/' + id + '/meta.json', JSON.stringify(meta), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
+      ...(obj.etag ? { onlyIf: { etagMatches: obj.etag } } : {}),
+    });
+    if (saved) await persistPublishedStockIndex(env, meta, null);
+  }
+}
+
+async function linkedInHash(bucket, key) {
+  const obj = await bucket.get(key);
+  if (!obj) throw new Error('linkedin-video-missing');
+  if (typeof crypto.DigestStream === 'function') {
+    const digest = new crypto.DigestStream('SHA-256');
+    await obj.body.pipeTo(digest);
+    return sha256HexOf(await digest.digest);
+  }
+  return sha256HexOf(await crypto.subtle.digest('SHA-256', await obj.arrayBuffer()));
+}
+
+// Sustituye el medio conservando la pieza, su número y su relación con la idea.
+// La imagen anterior y una copia privada de su ficha se conservan.
+export async function repairLinkedInStock(env, ctx, id, resolved = null) {
+  const bucket = env.STOCK_BUCKET;
+  const lock = await stockClaimKey('linkedin-repair', id);
+  const owner = 'repair-' + crypto.randomUUID();
+  const claim = await stockTryClaim(env, lock, { id: owner, at: new Date().toISOString(), kind: 'repair' }, { staleMs: 5 * 60 * 1000 });
+  if (!claim.won) throw new Error('linkedin-repair-in-progress');
+  let savedKey = null;
+  let committed = false;
+  try {
+    const metaKey = 'stock/' + id + '/meta.json';
+    const previous = await bucket.get(metaKey);
+    const old = previous ? await previous.json() : null;
+    if (!old || old.oculto) throw new Error('linkedin-stock-not-found');
+    if (old.type === 'video') {
+      const indexed = await persistPublishedStockIndex(env, old, ctx);
+      if (!indexed.ok) throw new Error('stock_index_update_failed');
+      return { ok: true, unchanged: true, meta: old };
+    }
+    if (!repairableLinkedInImage(old)) throw new Error('linkedin-stock-not-repairable');
+    const post = resolved || await resolveLinkedIn(old.prompt);
+    if (post.kind === 'image') return { ok: true, unchanged: true, kind: 'image', meta: old };
+    if (post.kind !== 'video' || !post.candidates?.length) throw new Error('linkedin-video-unavailable');
+
+    let key = 'stock/' + id + '/asset.mp4';
+    if (await bucket.head(key)) key = 'stock/' + id + '/linkedin-' + crypto.randomUUID() + '.mp4';
+    const info = await storeLinkedInVideo(bucket, post, { key });
+    savedKey = info.key;
+    const contentHash = await linkedInHash(bucket, info.key);
+    const backupKey = 'private/linkedin-repair/' + id + '.json';
+    if (!env.PRIVATE_IDEAS_BUCKET) throw new Error('linkedin-private-backup-unavailable');
+    if (!(await bucket.head(backupKey))) {
+      await bucket.put(backupKey, JSON.stringify(old), { httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' } });
+    }
+    const honest = etiquetasHonestas(old.tags || [], { ancho: info.width, alto: info.height });
+    const next = {
+      ...old, type: 'video', mime: 'video/mp4', ext: 'mp4', size: info.size,
+      assetKey: info.key, url: WORKER_PUBLIC_BASE + '/stock/asset/' + id + '?v=' + info.size,
+      ancho: info.width, alto: info.height, orientacion: honest.orientacion, tags: honest.tags,
+      durationSeconds: info.durationSeconds || null, contentHash,
+      replacedAt: new Date().toISOString(), replacedFromHash: old.contentHash || null,
+      previousImage: { assetKey: old.assetKey, mime: old.mime, size: old.size, contentHash: old.contentHash || null },
+      linkedinIds: [...new Set((post.aliases || []).map(a => a.id))],
+    };
+    delete next.validacion;
+    const poster = await linkedInPoster(post);
+    if (poster) await guardarPosterStock(env, next, poster);
+    else {
+      next.thumbnail = STOCK_PUBLIC_R2 + '/' + old.assetKey + '?v=' + (old.size || 0);
+      delete next.poster;
+    }
+    const written = await bucket.put(metaKey, JSON.stringify(next), {
+      httpMetadata: { contentType: 'application/json', cacheControl: 'public, max-age=300' },
+      ...(previous.etag ? { onlyIf: { etagMatches: previous.etag } } : {}),
+    });
+    if (!written) {
+      // Otro cambio concurrente: no se borra nada que pueda estar referenciado.
+      committed = true;
+      throw new Error('linkedin-stock-changed');
+    }
+    committed = true;
+    await stockForgetHash(env, old.contentHash, id);
+    await stockRememberHash(env, contentHash, id);
+    const indexed = await persistPublishedStockIndex(env, next, ctx);
+    if (!indexed.ok) throw new Error('stock_index_update_failed');
+    await rememberLinkedIn(env, id, post).catch(e => console.warn('[linkedin] aliases: ' + String(e?.message || e)));
+    return { ok: true, replaced: true, meta: await stockMetaById(env, id) || next };
+  } finally {
+    if (savedKey && !committed) await bucket.delete(savedKey).catch(() => {});
+    await stockReleaseClaim(env, lock, owner);
+  }
+}
+
+async function publishLinkedIn(env, ctx, req, link, comment, post) {
+  const publish = body => stockPublishHandler(new Request(new URL('/stock/publish', req.url).toString(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ motor: 'Telegram Import', prompt: link, comment,
+      title: comment ? comment.slice(0, 80) : (post.title ? post.title.slice(0, 80) : null), ...body }),
+  }), env, ctx);
+
+  let response;
+  if (post.kind === 'video') {
+    if (!post.candidates?.length) throw new Error('linkedin-video-unavailable');
+    const info = await storeLinkedInVideo(env.STOCK_BUCKET, post);
+    try {
+      const poster = await linkedInPoster(post);
+      response = await publish({
+        type: 'video', mime: 'video/mp4', r2Staged: info.key,
+        dimensions: { width: info.width, height: info.height },
+        durationSeconds: info.durationSeconds || undefined,
+        ...(poster ? { poster: poster.data } : {}),
+      });
+    } finally {
+      await env.STOCK_BUCKET.delete(info.key).catch(() => {});
+    }
+  } else if (post.kind === 'image' && post.image) {
+    response = await publish({ type: 'image', sourceUrl: post.image, title: comment ? comment.slice(0, 80) : null });
+  } else {
+    throw new Error('linkedin-post-unavailable');
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.id) {
+    const err = new Error('stock-publish-' + response.status + ': ' + String(data.error || 'sin detalle'));
+    err.assetPublished = Boolean(data.assetPublished);
+    throw err;
+  }
+  const meta = await stockMetaById(env, data.id);
+  if (!meta) throw Object.assign(new Error('linkedin-published-meta-missing'), { assetPublished: true });
+  if (post.kind === 'video' && meta.type !== 'video') {
+    throw Object.assign(new Error('linkedin-published-not-video'), { assetPublished: true });
+  }
+  await rememberLinkedIn(env, data.id, post).catch(e => console.warn('[linkedin] aliases: ' + String(e?.message || e)));
+  return { meta, reused: Boolean(data.reused) };
+}
+
+// true = este enlace de LinkedIn ha terminado; false = continuar con el importador externo.
+async function telegramLinkedInImport(env, ctx, req, args) {
+  const { chatId, link, comment, flags, progressId, host, post, repair = null, finalAttempt = false } = args;
+  const notify = async (html, plain) => {
+    const destination = await tgChatDeAvisos(env, chatId);
+    return tgAvisoSeguro(env, destination, destination === chatId ? progressId : null, html, plain);
+  };
+  const existing = repair || await linkedInExisting(env, post, link);
+  try {
+    let result;
+    if (existing && repairableLinkedInImage(existing) && post.kind === 'video') {
+      const fixed = await repairLinkedInStock(env, ctx, existing.id, post);
+      result = { meta: fixed.meta, repaired: Boolean(fixed.replaced) };
+      if (comment && hasIdeaIA(comment)) await queueExistingIdeaIA(env, ctx, fixed.meta, comment);
+    } else if (existing) {
+      if (comment && hasIdeaIA(comment)) await queueExistingIdeaIA(env, ctx, existing, comment);
+      result = { meta: existing, reused: true };
+    } else if (post.kind === 'video' || (post.kind === 'image' && post.image)) {
+      try {
+        result = await publishLinkedIn(env, ctx, req, link, comment, post);
+      } catch (e) {
+        if (!finalAttempt && !e.assetPublished) {
+          console.warn(JSON.stringify({ message: 'linkedin direct import failed; trying external importer', detail: String(e?.message || e).slice(0, 200) }));
+          return false;
+        }
+        throw e;
+      }
+    } else {
+      if (!finalAttempt) return false;
+      throw new Error(post.kind === 'image' ? 'El post de LinkedIn no contiene vídeo ni imagen.' : 'No se pudo verificar el contenido del post de LinkedIn.');
+    }
+    const m = result.meta;
+    const page = 'https://www.admira.studio/stock.html?highlight=' + encodeURIComponent(m.id);
+    let text;
+    if (result.reused) text = '♻️ Ya existe ' + (m.num ? '#' + m.num : m.id) + ' en Stock: no lo vuelvo a importar.';
+    else if (m.type === 'video') text = '✅ Publicado el vídeo en Stock' + (m.size ? ' · ' + (m.size / 1024 / 1024).toFixed(1) + ' MB' : '') + '.';
+    else text = '🖼️ No había vídeo en el enlace: rescatada la imagen del post y publicada en Stock.';
+    await notify(escHtml(text) + '\n<code>' + escHtml(link) + '</code>\n<a href="' + escHtml(page) + '">Verlo en Stock</a>', text + '\n' + link + '\n' + page);
+    if (flags?.capsula) await tgEncolarCapsula(env, req, chatId, link, flags, { orientacion: m.orientacion });
+    return true;
+  } catch (e) {
+    const detail = String(e?.message || e).slice(0, 260);
+    const saved = await saveTelegramImportFailure(env, { format: 'video', comment, host, chatId, link, phase: 'linkedin', detail }).catch(() => null);
+    const text = '⚠️ No pude importar el contenido de LinkedIn: ' + detail;
+    await notify(escHtml(text) + '\n<code>' + escHtml(link) + '</code>' + (saved ? '\nGuardado en Enlaces: <code>' + escHtml(saved.id) + '</code>' : ''), text + '\n' + link);
+    return true;
+  }
+}
+
+async function runPrivateLinkedInRepairs(env, ctx) {
+  const store = env.PRIVATE_IDEAS_BUCKET;
+  const key = 'private/linkedin-repair/request.json';
+  const obj = await store.get(key);
+  if (!obj) return;
+  const request = await obj.json();
+  if (!request || request.status !== 'pending' || !Array.isArray(request.ids)) return;
+  const results = [];
+  for (const id of [...new Set(request.ids)].slice(0, 4)) {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9-]{4,80}$/.test(id)) continue;
+    try {
+      const m = await stockMetaById(env, id);
+      if (!m || !isLinkedInLink(m.prompt)) throw new Error('linkedin-stock-not-found');
+      const post = await resolveLinkedIn(m.prompt);
+      const r = post.kind === 'video'
+        ? await repairLinkedInStock(env, ctx, id, post)
+        : { unchanged: true, meta: m };
+      if (post.kind === 'unknown') throw new Error('linkedin-post-unavailable');
+      results.push({ id, kind: post.kind, replaced: Boolean(r.replaced), unchanged: Boolean(r.unchanged),
+        type: r.meta?.type, ancho: r.meta?.ancho || null, alto: r.meta?.alto || null,
+        variants: (post.candidates || []).map(c => c.resolution), attempts: post.attempts || [] });
+    } catch (e) {
+      results.push({ id, error: String(e?.message || e).slice(0, 200) });
+    }
+  }
+  await store.put('private/linkedin-repair/result-' + String(request.requestId || 'latest').replace(/[^A-Za-z0-9-]/g, '').slice(0, 80) + '.json',
+    JSON.stringify({ at: new Date().toISOString(), results }), { httpMetadata: { contentType: 'application/json', cacheControl: 'private, no-store' } });
+  const current = await store.get(key);
+  if (current && (!obj.etag || current.etag === obj.etag)) await store.delete(key);
+  console.log(JSON.stringify({ message: 'linkedin private repairs', results }));
+}
+
+async function tgImportDedup(env, chatId, link, ideaCtx = null, ideaComment = null, options = {}) {
   const srcKey = await importSourceKeyResolved(link).catch(() => null);
   if (!srcKey || !env.STOCK_BUCKET) return { handled: false, release: async () => {} };
   let owner = await stockLiveSourceOwner(env, srcKey) || await stockLiveSourceOwner(env, srcKey + ':video') || await stockLiveSourceOwner(env, srcKey + ':audio');
@@ -4295,7 +4547,8 @@ async function tgImportDedup(env, chatId, link, ideaCtx = null, ideaComment = nu
       }
     } catch {}
   }
-  if (owner) {
+  const repair = Boolean(owner && options.repairLinkedIn && isLinkedInLink(link) && repairableLinkedInImage(owner));
+  if (owner && !repair) {
     const num = owner.num ? `#${owner.num}` : `<code>${escHtml(owner.id)}</code>`;
     console.log(JSON.stringify({ message: 'tg import dedup: ya existe', srcKey, id: owner.id, num: owner.num || null }));
     if (ideaComment) await queueExistingIdeaIA(env, ideaCtx, owner, ideaComment);
@@ -4310,7 +4563,7 @@ async function tgImportDedup(env, chatId, link, ideaCtx = null, ideaComment = nu
     await tgSend(env, chatId, `⏳ Ese enlace ya se está importando: no lanzo otra descarga.\n<code>${escHtml(link)}</code>`);
     return { handled: true };
   }
-  return { handled: false, release: () => stockReleaseClaim(env, tgKey, mine) };
+  return { handled: false, ...(repair ? { repair: owner } : {}), release: () => stockReleaseClaim(env, tgKey, mine) };
 }
 
 // ─── Importadores: alerta «ninguno sano» y reintento automático de Enlaces (13-dic-2026) ───
@@ -4759,6 +5012,8 @@ async function telegramWebhookHandler(req, env, ctx) {
     const noExt = !/\.[a-z0-9]{2,5}$/i.test(lu.pathname);
     const videoHost = /(youtube\.com|youtu\.be|vimeo\.com|tiktok\.com|instagram\.com|twitter\.com|x\.com|facebook\.com|dailymotion\.com)$/i.test(host);
     if (!isImage && noExt && !videoHost && /\b(imagen|image|foto|photo|png|jpe?g|webp)\b/i.test(text)) isImage = true;
+    // El texto del usuario o el título del post no deciden si LinkedIn contiene un vídeo.
+    if (isLinkedInLink(link)) isImage = false;
     imgName = (lu.pathname.split('/').pop() || '').replace(/\.[^.]+$/, '');
   } catch {}
 
@@ -4795,7 +5050,7 @@ async function telegramWebhookHandler(req, env, ctx) {
 
   const fmt = /\b(audio|mp3)\b/i.test(text) ? 'audio' : 'video';
   ctx.waitUntil((async () => {
-    const dd = await tgImportDedup(env, chatId, link, ctx, comment);
+    const dd = await tgImportDedup(env, chatId, link, ctx, comment, { repairLinkedIn: fmt === 'video' });
     if (dd.handled) { if (dd.existing) await tgEncolarCapsula(env, req, chatId, link, flags, { orientacion: dd.existing.orientacion }); return; }
     try {
     // Se guarda el id de ESTE mensaje: es el que se irá reescribiendo con el progreso y,
@@ -4803,6 +5058,16 @@ async function telegramWebhookHandler(req, env, ctx) {
     // donde se hizo, en vez de acumular mensajes sueltos.
     const progresoMsgId = await tgSend(env, chatId, `📥 Importando ${fmt === 'audio' ? 'audio 🎵' : 'vídeo 🎬'} de <b>${escHtml(host)}</b>…\n<code>${escHtml(link)}</code>\n<i>te aviso al publicar en Stock.</i>`);
     try {
+      let linkedin = null;
+      const linkedinArgs = { chatId, link, comment, flags, progressId: progresoMsgId, host };
+      if (fmt === 'video' && isLinkedInLink(link)) {
+        linkedin = await resolveLinkedIn(link);
+        console.log(JSON.stringify({ message: 'linkedin resolve', kind: linkedin.kind, variants: linkedin.candidates?.length || 0, attempts: linkedin.attempts || [] }));
+        if (linkedin.kind !== 'external') {
+          const done = await telegramLinkedInImport(env, ctx, req, { ...linkedinArgs, post: linkedin, repair: dd.repair || null });
+          if (done) return;
+        } else linkedin = null;
+      }
       const bases = admiraTubeBaseCandidates(env);
       // Health previo (4,5 s) → POST solo a la primera base sana; failover únicamente tras un «no aceptado»
       // explícito (5xx/404/408/429). Si el POST se queda sin respuesta NO se reintenta en otra base (ver tube-failover.mjs).
@@ -4858,6 +5123,14 @@ async function telegramWebhookHandler(req, env, ctx) {
           // de perderla. Se intenta DESPUÉS de fallar, nunca antes: los posts de LinkedIn CON
           // vídeo también traen og:image (la miniatura con el play), así que decidir por og:
           // de entrada rompería las importaciones de vídeo que hoy funcionan.
+          if (linkedin) {
+            const again = await resolveLinkedIn(link);
+            // Si antes se detectó un vídeo, una respuesta incompleta no convierte ese post en imagen.
+            const post = linkedin.kind === 'video' && again.kind !== 'video'
+              ? { ...linkedin, candidates: [] } : again;
+            await telegramLinkedInImport(env, ctx, req, { ...linkedinArgs, post: post.kind === 'external' ? linkedin : post, repair: dd.repair || null, finalAttempt: true });
+            return;
+          }
           const og = await sniffOpenGraph(link);
           if (og.image) {
             const pubReq = new Request(new URL('/stock/publish', req.url).toString(), {
@@ -6544,8 +6817,9 @@ export async function stockPublishHandler(req, env, ctx) {
   // del publish ya salen por un dominio no bloqueado.
 
   const importedVideo = type === 'video' && motor === 'yt-dlp';
-  const measured = importedVideo ? durationSeconds(body.durationSeconds) : null;
-  const clock = importedVideo && !measured && ext === 'mp4' ? movieClock() : null;
+  const linkedInVideo = type === 'video' && motor === 'Telegram Import' && !!r2Staged && r2Staged.startsWith('uploads/linkedin-');
+  const measured = importedVideo || linkedInVideo ? durationSeconds(body.durationSeconds) : null;
+  const clock = (importedVideo || linkedInVideo) && !measured && ext === 'mp4' ? movieClock() : null;
   if (bytes) clock?.push(bytes);
   let assetSize = bytes ? bytes.length : 0;
   const putOptions = {
@@ -9034,6 +9308,8 @@ export default {
     }
     if (event && event.cron === '*/2 * * * *') {
       if (env.RECORTE_KV) ctx.waitUntil(runIdeaIA(env).catch(e => console.warn('[ideaia-telegram] cron: ' + String(e?.message || e).slice(0, 160))));
+      // Reparaciones silenciosas solicitadas por un administrador desde el almacenamiento privado.
+      if (env.PRIVATE_IDEAS_BUCKET) ctx.waitUntil(runPrivateLinkedInRepairs(env, ctx).catch(e => console.warn('[linkedin] repair queue: ' + String(e?.message || e).slice(0, 160))));
       ctx.waitUntil(recoverMedia(env,ctx));
       ctx.waitUntil(capsulasEnVuelo(env));
       ctx.waitUntil(tgEntregarPendientes(env));
@@ -9339,6 +9615,31 @@ export default {
         res = await notifyHandler(req, env, ctx);
       } else if (path === '/telegram/webhook' && req.method === 'POST') {
         res = await telegramWebhookHandler(req, env, ctx);
+      } else if (path === '/stock/linkedin-repair' && req.method === 'POST') {
+        const key = req.headers.get('X-Notify-Key') || '';
+        if (!key || !env.NOTIFY_KEY || !(await stockIngestAuthorized(key, env.NOTIFY_KEY))) {
+          res = json({ ok: false, error: 'unauthorized' }, { status: 401 });
+        } else {
+          const b = await req.json().catch(() => ({}));
+          const id = typeof b?.id === 'string' && /^[A-Za-z0-9-]{4,80}$/.test(b.id) ? b.id : '';
+          if (!id) res = json({ ok: false, error: 'bad-id' }, { status: 400 });
+          else {
+            try {
+              if (b.dryRun === true) {
+                const m = await stockMetaById(env, id);
+                if (!m || !isLinkedInLink(m.prompt)) throw new Error('linkedin-stock-not-found');
+                const post = await resolveLinkedIn(m.prompt);
+                res = json({ ok: true, id, kind: post.kind, variants: (post.candidates || []).map(c => c.resolution), attempts: post.attempts || [] });
+              } else {
+                const r = await repairLinkedInStock(env, ctx, id);
+                const m = r.meta;
+                res = json({ ok: true, id, replaced: Boolean(r.replaced), unchanged: Boolean(r.unchanged), type: m.type, mime: m.mime, ancho: m.ancho, alto: m.alto, size: m.size });
+              }
+            } catch (e) {
+              res = json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 409 });
+            }
+          }
+        }
       } else if (path === '/telegram/ideaia-process' && req.method === 'POST') {
         const key = req.headers.get('X-Notify-Key') || '';
         if (!key || !env.NOTIFY_KEY || !(await stockIngestAuthorized(key, env.NOTIFY_KEY))) {
