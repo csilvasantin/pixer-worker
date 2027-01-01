@@ -9,7 +9,7 @@ const recuperarContenidos = env => coordinar(env, { accion: 'recuperar' });
 export default {
   fetch(req, env, ctx) {
     const path = new URL(req.url).pathname;
-    if (path === '/contenidos-trabajos' || path === '/contenidos-trabajos/archivo') return contenidosTrabajosHandler(req, env);
+    if (path === '/contenidos-trabajos' || path === '/contenidos-trabajos/archivo' || path === '/contenidos-trabajos/clip') return contenidosTrabajosHandler(req, env);
     return worker.fetch(req, withPrivateStorage(env), ctx);
   },
   scheduled(event, env, ctx) {

@@ -25,7 +25,7 @@ export const PASOS = {
   enlazando: [90, 'Enlazando a la idea'],
   listo: [100, 'Listo'],
 };
-const ESTIMADOS = { transformar: 30, version: 60, animacion: 120 };
+const ESTIMADOS = { transformar: 30, version: 60, animacion: 180 };
 
 const response = (o, status = 200) => Response.json(o, {
   status, headers: { 'cache-control': 'private, no-store', 'x-robots-tag': 'noindex, nofollow, noarchive' },
@@ -81,7 +81,7 @@ export function publico(j) {
 
 function textoPaso(j) {
   if (j.paso === 'estilo') return 'Eligiendo estilo: ' + (j.estiloNombre || 'automático');
-  if (j.paso === 'generando') return j.op === 'transformar' ? 'Generando el nuevo formato' : j.op === 'animacion' ? 'Generando animación' : 'Generando imagen';
+  if (j.paso === 'generando') return j.op === 'transformar' ? 'Generando el nuevo formato' : j.op === 'animacion' ? (j.clipIA ? 'Generando vídeo · montaje final de 15 s' : 'Generando vídeo') : 'Generando imagen';
   return (PASOS[j.paso] || PASOS.cola)[1];
 }
 
@@ -234,7 +234,7 @@ async function resultadoMeta(env, j, meta) {
   return { resultado: meta.id, num: meta.num || null, ancho: meta.ancho || null, alto: meta.alto || null, duracion: meta.durationSeconds || null, elemento: e, miniatura };
 }
 
-const PROMPT = 'Animate this image into a short cinematic clip. Preserve the original composition, characters, objects and all existing text. Use subtle natural movement and a gentle camera push-in. No new text, no speech, no scene cuts.';
+const PROMPT = 'Bring this image to life as a continuous cinematic shot. The characters and objects visibly move naturally within the scene, while the camera moves gently. Preserve the original composition, characters, objects and all existing text throughout the shot. Keep the original orientation and framing. No new text, no speech, no scene cuts.';
 const ORDEN = ['xai', 'cloudflare', 'vertex'];
 
 export class ContenidosTrabajos {
@@ -314,9 +314,18 @@ export class ContenidosTrabajos {
           try {
             const ctx = await resolveContent(this.env, j.pieza);
             if (!ctx || ctx.privado) throw new Error('la pieza original no está disponible para animarla');
+            if (Math.abs(info.duration - 15) > 0.05) throw new Error('el vídeo final debe durar exactamente 15 segundos');
+            const ref = await contentReference(this.env, ctx.source);
+            const real = ref ? imageSize(ref.bytes) : null;
+            const sw = Number(real?.width || ctx.source.ancho || ctx.source.width);
+            const sh = Number(real?.height || ctx.source.alto || ctx.source.height);
+            if (sw && sh && Math.abs(Math.log((info.width / info.height) / (sw / sh))) > 0.035)
+              throw new Error('el vídeo final no conserva la proporción de la imagen original');
             const n = await this.persist(cambiarPaso(j, 'subiendo'));
-            const meta = await this.publicarAnimacion(n, ctx, bytes, { proveedor: 'ffmpeg', modelo: 'ffmpeg-ken-burns', poster: await contentReference(this.env, ctx.source) });
+            const ia = j.clipIA ? { proveedor: j.proveedorIA || 'xai', modelo: j.modeloIA || 'grok-imagine-video' } : { proveedor: 'ffmpeg', modelo: 'ffmpeg-ken-burns' };
+            const meta = await this.publicarAnimacion(n, ctx, bytes, { ...ia, poster: ref });
             const final = await this.terminarEnlazando(n, meta);
+            await this.env.STOCK_BUCKET.delete(ROOT + 'clip/' + id + '.mp4').catch(() => {});
             return response({ ok: true, trabajo: publico(final) });
           } catch (e) {
             const cur = await this.leer(id);
@@ -405,7 +414,7 @@ export class ContenidosTrabajos {
         if (!j) continue;
         if (b.accion === 'mac') {
           if (j.mac && (j.estado === 'pendiente' || (j.estado === 'procesando' && j.procesadorId === b.procesador)))
-            out.push({ job: j.job, op: j.op, pieza: j.pieza, formato: j.formato, modo: j.modo, estado: j.estado, creado: j.creado, procesador: j.procesadorId || null, central: true, intento: j.intento });
+            out.push({ job: j.job, op: j.op, pieza: j.pieza, formato: j.formato, modo: j.modo, estado: j.estado, creado: j.creado, procesador: j.procesadorId || null, central: true, intento: j.intento, clipIA: Boolean(j.clipIA), proveedorIA: j.proveedorIA || null });
         } else if (b.accion === 'recuperar') {
           if (j.mac) {
             if (Date.now() - Date.parse(j.actualizado || j.creado) > 30 * 60 * 1000 && j.estado === 'pendiente')
@@ -451,6 +460,13 @@ export class ContenidosTrabajos {
         procesador: j.op === 'transformar' ? 'Mac Studio' : 'Pixer · Cloudflare',
         procesadorId: null, mac: j.op === 'transformar',
       };
+      // Si ya existe el clip de IA, Mac Studio vuelve a montarlo sin generar otro.
+      if (n.op === 'animacion' && n.clipIA && !n.resultado) {
+        Object.assign(n, { mac: true, procesador: 'Mac Studio · ffmpeg + IA' });
+        await this.persist(n);
+        await put(env.STOCK_BUCKET, dedup, { job: n.job });
+        return { ok: true, trabajo: publico(n) };
+      }
       // Si ya se publicó, el reintento solo termina el enlace.
       if (!n.resultado) {
         delete n.proveedor; delete n.proveedorId; delete n.proveedoresProbados; delete n.aviso;
@@ -480,7 +496,8 @@ export class ContenidosTrabajos {
           extra.consejero = ctx.idea?.consejero || null;
           extra.idea = ctx.idea?.pieza || null;
         }
-        let n = cambiarPaso(j, 'analizando', extra);
+        if (j.clipIA) extra.procesador = 'Mac Studio · ' + (j.proveedorIA === 'vertex' ? 'Vertex Veo' : j.proveedorIA === 'cloudflare' ? 'Cloudflare' : 'Grok Imagine');
+        let n = cambiarPaso(j, j.clipIA ? 'generando' : 'analizando', extra);
         n.progreso = Math.max(j.progreso || 0, 10);
         await this.persist(n);
         return { ok: true, estado: n.estado, trabajo: publico(n) };
@@ -705,10 +722,11 @@ export class ContenidosTrabajos {
       return null;
     }
     const ref = await contentReference(env, source);
-    const aspect = aspecto(source);
+    const actualSize = ref ? imageSize(ref.bytes) : null;
+    const aspect = actualSize ? aspecto({ ...source, ancho: actualSize.width, alto: actualSize.height }) : aspecto(source);
 
     if (!j.proveedorId) {
-      await this.cambio(j.job, 'estilo', { estilo: 'movimiento-suave', estiloNombre: 'movimiento suave · 8 s · ' + aspect, formato: aspect });
+      await this.cambio(j.job, 'estilo', { estilo: 'movimiento-suave', estiloNombre: 'movimiento del contenido · 15 s · ' + aspect, formato: aspect, duracionObjetivo: 15 });
       await this.cambio(j.job, 'generando');
     }
 
@@ -726,7 +744,7 @@ export class ContenidosTrabajos {
           if (elegido === 'cloudflare') {
             // Workers AI no ofrece generación de vídeo de forma nativa; solo se usa si hay un modelo configurado.
             if (!env.AI || !env.CONTENIDOS_CLOUDFLARE_VIDEO_MODEL) throw new Error('Cloudflare Workers AI sin modelo de vídeo configurado');
-            const d = await env.AI.run(env.CONTENIDOS_CLOUDFLARE_VIDEO_MODEL, { prompt: PROMPT, image: ref.dataUrl, duration: 8, aspect_ratio: aspect });
+            const d = await env.AI.run(env.CONTENIDOS_CLOUDFLARE_VIDEO_MODEL, { prompt: PROMPT, image: ref.dataUrl, duration: 15, aspect_ratio: aspect });
             const data = d?.video?.bytesBase64Encoded || d?.video_base64 || d?.b64_json;
             if (typeof data === 'string') return await this.guardarVideo(j, ctx, ref, fromBase64(data), 'cloudflare', env.CONTENIDOS_CLOUDFLARE_VIDEO_MODEL);
             const url = d?.video?.url || d?.url;
@@ -735,11 +753,13 @@ export class ContenidosTrabajos {
           }
           if (elegido === 'xai') {
             if (!env.XAI_KEY) throw new Error('xAI no configurado');
-            const r = await fetch('https://api.x.ai/v1/videos/generations', {
+            const pedir = duration => fetch('https://api.x.ai/v1/videos/generations', {
               method: 'POST', headers: { authorization: 'Bearer ' + env.XAI_KEY, 'content-type': 'application/json' },
-              body: JSON.stringify({ model: 'grok-imagine-video', prompt: PROMPT, image: { url: ref.dataUrl }, duration: 8, aspect_ratio: aspect, resolution: '720p' }),
+              body: JSON.stringify({ model: 'grok-imagine-video', prompt: PROMPT, image: { url: ref.dataUrl }, duration, aspect_ratio: aspect, resolution: '720p' }),
               signal: AbortSignal.timeout(60000),
             });
+            let r = await pedir(15);
+            if (r.status === 400 || r.status === 422) r = await pedir(10);
             if (!r.ok) throw await errorHttp(r, 'xAI');
             const d = await r.json();
             if (!d.request_id) throw new Error('xAI no devolvió el identificador del vídeo');
@@ -819,7 +839,7 @@ export class ContenidosTrabajos {
   async aMac(j) {
     await this.cambio(j.job, 'generando', {
       mac: true, estado: 'pendiente', procesador: 'Mac Studio · ffmpeg', procesadorId: null,
-      proveedor: 'ffmpeg', proveedorId: null, estilo: 'ken-burns', estiloNombre: 'Ken Burns con paralaje · 8 s',
+      proveedor: 'ffmpeg', proveedorId: null, estilo: 'ken-burns', estiloNombre: 'Ken Burns con paralaje · 15 s',
       aviso: (j.aviso ? j.aviso + ' ' : '') + 'Animación alternativa con Mac Studio.',
     });
     // El procesador de Mac solo recoge pendientes.
@@ -837,16 +857,20 @@ export class ContenidosTrabajos {
   }
 
   async guardarVideo(j, ctx, ref, bytes, proveedor, modelo) {
+    const info = mp4Info(bytes);
+    if (!info.valid) throw new Error('el proveedor no devolvió un vídeo MP4 válido');
     try {
-      await this.cambio(j.job, 'subiendo');
-      const meta = await this.publicarAnimacion(j, ctx, bytes, { proveedor, modelo, poster: ref });
-      const datos = await resultadoMeta(this.env, j, meta);
-      await this.cambio(j.job, 'enlazando', datos);
-      const enlace = await linkContent(this.env, j.pieza, meta);
-      await this.cambio(j.job, 'listo', {
-        ...datos, estado: 'hecha', progreso: 100, error: null, terminado: now(),
-        idea: enlace.pieza || null, sinIdea: Boolean(enlace.sinIdea),
+      // Mac Studio termina el vídeo: 15 s exactos, H.264 y formato de la imagen original.
+      await this.env.STOCK_BUCKET.put(ROOT + 'clip/' + j.job + '.mp4', bytes, {
+        httpMetadata: { contentType: 'video/mp4', cacheControl: 'private, no-store' },
       });
+      await this.cambio(j.job, 'generando', {
+        progreso: 62, clipIA: true, proveedorIA: proveedor, modeloIA: modelo,
+        duracionIA: Math.round(info.duration * 100) / 100,
+        mac: true, procesador: (ctx.idea?.consejero ? ctx.idea.consejero + ' · ' : '') + 'Mac Studio · montaje de 15 s',
+        procesadorId: null, proveedorId: null,
+      });
+      await this.patch(j.job, { estado: 'pendiente', mac: true });
       return null;
     } catch (e) { throw new ErrorPublicacion(short(e, 300)); }
   }
@@ -875,6 +899,17 @@ export async function contenidosTrabajosHandler(req, env0) {
 
   if (u.pathname === '/contenidos-trabajos/archivo') {
     return stub(env, 'coordinador').fetch('https://contenidos/archivo' + u.search, { method: 'POST', body });
+  }
+  if (u.pathname === '/contenidos-trabajos/clip') {
+    const id = u.searchParams.get('job') || '';
+    const procesador = u.searchParams.get('procesador') || '';
+    const r = await coordinar(env, { accion: 'interno', job: id });
+    const j = r.trabajo;
+    if (!j || !j.clipIA || !j.mac || j.estado !== 'procesando' || j.procesadorId !== procesador)
+      return response({ ok: false, error: 'clip no disponible para este procesador' }, 404);
+    const o = await env.STOCK_BUCKET.get(ROOT + 'clip/' + id + '.mp4');
+    if (!o) return response({ ok: false, error: 'clip no encontrado' }, 404);
+    return new Response(o.body, { headers: { 'content-type': 'video/mp4', 'cache-control': 'private, no-store', 'x-robots-tag': 'noindex, nofollow' } });
   }
   let b;
   try { b = JSON.parse(new TextDecoder().decode(body)); } catch { return response({ ok: false, error: 'json' }, 400); }
