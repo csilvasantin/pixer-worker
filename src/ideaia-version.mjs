@@ -309,11 +309,115 @@ async function publishVersion(env, { id, source, idea, style, image, prompt, des
   return { meta, reused: false };
 }
 
-async function attachVersion(env, source, versionMeta, style) {
+export async function sourceLineage(env, sourceId, hint = null) {
+  const bucket = env.STOCK_BUCKET;
+  const chain = [];
+  const seen = new Set();
+  let index = null;
+  const queue = [sourceId];
+  while (queue.length && chain.length < 8) {
+    const id = String(queue.shift() || '');
+    if (!id || seen.has(id) || !/^[A-Za-z0-9_.:-]{3,160}$/.test(id)) continue;
+    seen.add(id);
+    let m = chain.length === 0 && hint ? hint : await getJson(bucket, 'stock/' + id + '/meta.json');
+    if (!m) {
+      if (!index) {
+        const o = await getJson(bucket, STOCK_INDEX_KEY);
+        index = Array.isArray(o) ? o : (o?.items || []);
+      }
+      m = index.find(x => x && x.id === id) || null;
+    }
+    if (!m) continue;
+    chain.push(m);
+    if (m.sourceStockId) queue.push(m.sourceStockId);
+    else if (m.ideaStockId && m.ideaStockId !== m.id) queue.push(m.ideaStockId);
+    else {
+      const tags = Array.isArray(m.tags) ? m.tags : [];
+      const exact = /origen\s+([A-Za-z0-9_-]+)/.exec(String(m.prompt || ''));
+      const parent = exact ? 'derivado-de-' + exact[1] : tags.find(t => String(t).startsWith('derivado-de-'));
+      if (parent) queue.push(String(parent).slice(12));
+      else {
+        const match = /origen\s+([A-Za-z0-9_-]+)/.exec(String(m.prompt || ''));
+        if (match) queue.push(match[1]);
+      }
+    }
+    if (m.ideaStockId && !seen.has(m.ideaStockId) && !queue.includes(m.ideaStockId)) queue.push(m.ideaStockId);
+  }
+  return chain;
+}
+
+function findRelatedIdea(doc, chain) {
+  for (const s of chain) {
+    const i = findIdea(doc, s);
+    if (i) return i;
+  }
+  for (const s of chain) {
+    const i = doc.ideas.find(x =>
+      (x.versiones || []).some(v => v && v.stockId === s.id) ||
+      (x.animaciones || []).some(v => v && v.stockId === s.id) ||
+      (x.transformaciones || []).some(v => v && v.stockId === s.id));
+    if (i) return i;
+    if (s.ideaStockId) {
+      const j = doc.ideas.find(x => x.stockId === s.ideaStockId);
+      if (j) return j;
+    }
+  }
+  return null;
+}
+
+export function privateSource(chain, idea) {
+  if (chain.some(m => m && (m.privado === true || isPrivateEmail(m)))) return true;
+  const f = String(idea?.fuente || idea?.ideaSource || '').toLowerCase();
+  return Boolean(idea && (idea.emailPrivado || idea.emailMeta || /^(email|correo|e-mail|email-captura)$/.test(f)));
+}
+
+export async function resolveContent(env, id) {
+  const chain = await sourceLineage(env, id);
+  if (!chain.length || chain[0].id !== id) return null;
+  const doc = await readIdeas(env.RECORTE_KV);
+  const idea = findRelatedIdea(doc, chain);
+  const source = chain[0];
+  const thumbnail = privateSource(chain, idea) ? null :
+    source.type === 'image' && source.assetKey ? PUBLIC_BASE + '/' + source.assetKey :
+    await env.STOCK_BUCKET.head('stock/' + id + '/poster.jpg') ? PUBLIC_BASE + '/stock/' + id + '/poster.jpg' : null;
+  return { source, chain, idea, thumbnail, privado: privateSource(chain, idea) };
+}
+
+export async function linkContent(env, sourceId, result) {
+  const ctx = await resolveContent(env, sourceId);
+  if (!ctx) throw new Error('pieza-no-encontrada');
+  if (!ctx.idea) return { ok: true, sinIdea: true };
+  const field = result.motor === 'ideaia-version' ? 'versiones' :
+    result.motor === 'contenidos-animacion' ? 'animaciones' : 'transformaciones';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await readIdeas(env.RECORTE_KV);
+    const idea = doc.ideas.find(i => i.stockId === ctx.idea.stockId && Number(i.pieza) === Number(ctx.idea.pieza));
+    if (!idea) throw new Error('idea-no-encontrada');
+    const list = Array.isArray(idea[field]) ? idea[field] : [];
+    if (list.some(v => v && v.stockId === result.id)) return { ok: true, pieza: idea.pieza };
+    const entry = {
+      stockId: result.id, num: result.num || null, type: result.type,
+      estilo: result.estilo || (result.motor === 'contenidos-animacion' ? 'animacion' : 'formato'),
+      estiloNombre: result.estiloNombre || (result.motor === 'contenidos-animacion' ? 'animación' : 'formato'),
+      url: result.privado ? null : PUBLIC_BASE + '/' + result.assetKey,
+      stock: result.privado ? null : 'https://www.admira.studio/stock.html?highlight=' + encodeURIComponent(result.id),
+      sourceStockId: sourceId, privado: Boolean(result.privado), creada: result.createdAt, modelo: result.modelo || result.motor || null,
+    };
+    await env.RECORTE_KV.put(KV_IDEAS, JSON.stringify({ ...doc, ideas: doc.ideas.map(i => i === idea ? { ...i, [field]: [...list, entry] } : i) }));
+    const check = await readIdeas(env.RECORTE_KV);
+    const again = check.ideas.find(i => i.stockId === idea.stockId && Number(i.pieza) === Number(idea.pieza));
+    if (again && (again[field] || []).some(v => v && v.stockId === result.id)) return { ok: true, pieza: idea.pieza };
+  }
+  throw new Error('no se pudo enlazar el resultado con la idea');
+}
+
+export async function contentReference(env, source) { return referenceImage(env, source); }
+
+async function attachVersion(env, source, versionMeta, style, related = null) {
   const kv = env.RECORTE_KV;
   for (let attempt = 0; attempt < 3; attempt++) {
     const doc = await readIdeas(kv);
-    const idea = findIdea(doc, source);
+    const idea = related ? findRelatedIdea(doc, related) : findIdea(doc, source);
     if (!idea) return { ok: false, motivo: 'idea-no-encontrada' };
     const versiones = Array.isArray(idea.versiones) ? idea.versiones : [];
     if (versiones.some(v => v && v.stockId === versionMeta.id)) {
@@ -335,7 +439,7 @@ async function attachVersion(env, source, versionMeta, style) {
     const ideas = doc.ideas.map(i => (i === idea ? updated : i));
     await kv.put(KV_IDEAS, JSON.stringify({ ...doc, ideas }));
     const check = await readIdeas(kv);
-    const again = findIdea(check, source);
+    const again = related ? findRelatedIdea(check, related) : findIdea(check, source);
     if (again && (again.versiones || []).some(v => v && v.stockId === versionMeta.id)) {
       try {
         await kv.put('ideas-consejeros:pdf:' + again.pieza, toBase64(buildIdeaPdf(again)));
@@ -349,19 +453,53 @@ async function attachVersion(env, source, versionMeta, style) {
 export async function createGraphicVersion(env, sourceId, opts = {}) {
   const bucket = env.STOCK_BUCKET;
   const fetchImpl = opts.fetchImpl || fetch;
-  const source = await getJson(bucket, 'stock/' + sourceId + '/meta.json');
+  const progress = async (paso, extra = {}) => {
+    if (opts.onProgress) {
+      try { await opts.onProgress(paso, extra); }
+      catch (e) { console.warn('[ideaia-version] progreso: ' + clean(e?.message || e, 120)); }
+    }
+  };
+  await progress('analizando');
+  let source = await getJson(bucket, 'stock/' + sourceId + '/meta.json');
+  let chain = null;
+  if (opts.manual) {
+    chain = await sourceLineage(env, sourceId, source);
+    if (!source && chain[0]?.id === sourceId) source = chain[0];
+  }
   if (!source) return { ok: false, error: 'pieza-no-encontrada' };
   if (!opts.force && !wantsVersion(source) && !opts.requested) return { ok: false, error: 'sin-etiquetas-ideaia-version' };
 
   const doc = await readIdeas(env.RECORTE_KV);
-  const idea = findIdea(doc, source);
-  if (!idea) return { ok: false, pendiente: true, error: 'idea-aun-no-registrada' };
+  const idea = opts.manual ? findRelatedIdea(doc, chain) : findIdea(doc, source);
+  if (!idea && !opts.manual) return { ok: false, pendiente: true, error: 'idea-aun-no-registrada' };
+  if (opts.manual && source.type !== 'image' && source.type !== 'video') return { ok: false, error: 'solo se pueden convertir imágenes y vídeos' };
 
+  let manualRef = null, manualDesc = null;
   const stateKey = ROOT + 'state/' + source.id + '.json';
   const state = (await getJson(bucket, stateKey)) || { attempts: 0, versions: [] };
-  const used = (idea.versiones || []).map(v => v.estilo).filter(Boolean);
+  const used = (idea?.versiones || []).map(v => v.estilo).filter(Boolean);
+  if (opts.manual) {
+    for (const v of state.versions || []) if (v.estilo && !used.includes(v.estilo)) used.push(v.estilo);
+    if (source.estilo && !used.includes(source.estilo)) used.push(source.estilo);
+  }
   let style = opts.style ? styleById(opts.style) : null;
   if (opts.style && !style) return { ok: false, error: 'estilo-desconocido', estilos: VERSION_STYLES.map(s => s.id) };
+  if (opts.manual && !style) {
+    manualRef = await referenceImage(env, source);
+    if (!manualRef) return { ok: false, error: 'la pieza no tiene una imagen o un fotograma disponible' };
+    manualDesc = await describeReference(env, manualRef, source, idea, fetchImpl);
+    style = chooseStyle(manualDesc.estiloOriginal + ' ' + (source.estiloNombre || ''), used);
+    if (!style) {
+      for (const candidate of VERSION_STYLES) {
+        if (candidate.id !== source.estilo && !style) style = candidate;
+      }
+      // Todos los estilos se han usado: se permite una nueva combinación empezando por un estilo distinto.
+      for (const candidate of [...VERSION_STYLES].filter(x => x.id !== source.estilo)) {
+        const exists = await bucket.head('stock/' + versionId(source.id, candidate.id) + '/meta.json');
+        if (!exists) { style = candidate; break; }
+      }
+    }
+  }
   if (!style) {
     const doneSame = (state.versions || []).find(v => v.stockId);
     if (!opts.another && doneSame) style = styleById(doneSame.estilo);
@@ -369,17 +507,19 @@ export async function createGraphicVersion(env, sourceId, opts = {}) {
   }
   if (!style) return { ok: false, error: 'sin-estilo-disponible' };
   const id = versionId(source.id, style.id);
-  const privateOnly = isPrivateEmail(source);
+  const privateOnly = opts.manual ? privateSource(chain, idea) : isPrivateEmail(source);
+  if (opts.manual) await progress('estilo', { estilo: style.id, estiloNombre: style.nombre });
 
   const already = privateOnly
     ? await getJson(bucket, ROOT + 'meta/' + id + '.json')
     : await getJson(bucket, 'stock/' + id + '/meta.json');
   if (already) {
-    const attached = await attachVersion(env, source, already, style);
-    return { ok: true, reused: true, id, estilo: style.id, pieza: attached.pieza, num: already.num || null, attached: attached.ok };
+    await progress('enlazando', { estilo: style.id, estiloNombre: style.nombre });
+    const attached = opts.manual && !idea ? { ok: false } : await attachVersion(env, source, already, style, opts.manual ? chain : null);
+    return { ok: true, reused: true, id, estilo: style.id, estiloNombre: style.nombre, pieza: attached.pieza, num: already.num || null, attached: attached.ok, privado: Boolean(already.privado), ancho: already.ancho, alto: already.alto };
   }
-  if (!opts.force && state.nextTry && state.nextTry > Date.now()) return { ok: false, pendiente: true, error: 'reintento-programado' };
-  if (!opts.force && state.attempts >= MAX_ATTEMPTS) return { ok: false, error: 'demasiados-intentos', detail: state.error || null };
+  if (!opts.manual && !opts.force && state.nextTry && state.nextTry > Date.now()) return { ok: false, pendiente: true, error: 'reintento-programado' };
+  if (!opts.manual && !opts.force && state.attempts >= MAX_ATTEMPTS) return { ok: false, error: 'demasiados-intentos', detail: state.error || null };
 
   const lockKey = ROOT + 'lock/' + id + '.json';
   const lock = await bucket.put(lockKey, JSON.stringify({ at: new Date().toISOString() }), {
@@ -395,18 +535,20 @@ export async function createGraphicVersion(env, sourceId, opts = {}) {
   }
 
   try {
-    const ref = await referenceImage(env, source);
-    const desc = await describeReference(env, ref, source, idea, fetchImpl);
+    const ref = manualRef || await referenceImage(env, source);
+    const desc = manualDesc || await describeReference(env, ref, source, idea, fetchImpl);
     const aspect = source.orientacion === 'horizontal' ? 'horizontal' : source.orientacion === 'vertical' ? 'vertical' : (source.alto > source.ancho ? 'vertical' : source.ancho > source.alto ? 'horizontal' : 'cuadrado');
     const prompt = buildVersionPrompt({ idea, source, style, descripcion: desc.descripcion, estiloOriginal: desc.estiloOriginal, aspect });
+    await progress('generando', { estilo: style.id, estiloNombre: style.nombre });
     const image = await generateImage(env, prompt, ref, aspect, fetchImpl);
-    image.model = image.model;
+    await progress('subiendo');
     const published = await publishVersion(env, { id, source, idea, style, image, prompt, descripcion: desc.descripcion, estiloOriginal: desc.estiloOriginal, privateOnly });
-    const attached = await attachVersion(env, source, published.meta, style);
+    await progress('enlazando', { miniatura: privateOnly ? null : PUBLIC_BASE + '/' + published.meta.assetKey });
+    const attached = opts.manual && !idea ? { ok: false } : await attachVersion(env, source, published.meta, style, opts.manual ? chain : null);
     const versions = [...(state.versions || []).filter(v => v.stockId !== id), { stockId: id, estilo: style.id, num: published.meta.num || null, at: new Date().toISOString() }];
     await putJson(bucket, stateKey, { status: 'hecha', attempts: state.attempts || 0, estiloOriginal: desc.estiloOriginal || null, versions, at: new Date().toISOString() });
     console.log(JSON.stringify({ message: 'ideaia-version-creada', source: source.id, id, estilo: style.id, pieza: attached.pieza || null }));
-    return { ok: true, id, estilo: style.id, estiloNombre: style.nombre, num: published.meta.num || null, pieza: attached.pieza || idea.pieza, attached: attached.ok, privado: privateOnly, ancho: published.meta.ancho, alto: published.meta.alto, mime: published.meta.mime };
+    return { ok: true, id, estilo: style.id, estiloNombre: style.nombre, num: published.meta.num || null, pieza: attached.pieza || idea?.pieza || null, attached: attached.ok, privado: privateOnly, ancho: published.meta.ancho, alto: published.meta.alto, mime: published.meta.mime };
   } catch (e) {
     const attempts = (state.attempts || 0) + 1;
     await putJson(bucket, stateKey, { ...state, status: 'error', attempts, error: clean(e?.message || e, 200), nextTry: Date.now() + Math.min(60, 2 ** attempts) * 60 * 1000, at: new Date().toISOString() });
@@ -438,8 +580,17 @@ export async function runIdeaVersions(env, opts = {}) {
       const raw = await env.RECORTE_KV.get(k.name);
       let v = null;
       try { v = raw ? JSON.parse(raw) : null; } catch { v = null; }
-      if (!v || !v.job || v.estado === 'hecha' || v.estado === 'error') continue;
+      if (!v || !v.job || v.estado === 'hecha' || v.estado === 'error' || v.estado === 'delegada') continue;
       const id = k.name.slice('contenidos-acciones:version:'.length);
+      // El servicio inmediato recoge también los pedidos antiguos o los que quedaron en espera.
+      if (env.CONTENIDOS_TRABAJOS && /^ver-[A-Za-z0-9_-]{3,120}$/.test(v.job)) {
+        const { coordinar } = await import('./contenidos-trabajos.mjs');
+        const d = await coordinar(env, { accion: 'crear', trabajo: { job: v.job, op: 'version', pieza: id, creado: new Date().toISOString() } });
+        if (d?.ok) {
+          await env.RECORTE_KV.put(k.name, JSON.stringify({ ...v, estado: 'delegada', delegadaA: d.trabajo.job }));
+          continue;
+        }
+      }
       if (!id || todo.some(t => t.id === id && t.kvKey)) continue;
       todo.unshift({ id, another: true, requested: true, kvKey: k.name, job: v.job });
     }
