@@ -83,6 +83,7 @@ import { CAPSULA_MAX_BYTES, validateEditableCapsula, boundedJson, capsuleWriteAu
 import { parseImportFlags, buildCapsulaEncargo } from './telegram-capsula.mjs';
 import { processTelegramEmailIdea, PRIVATE_EMAIL_PREFIX } from './telegram-idea-email.mjs';
 import { runIdeaIA, queueExistingIdeaIA, fromTelegram } from './telegram-ideaia.mjs';
+import { runIdeaVersions } from './ideaia-version.mjs';
 import { CAPSULA_URL_JOB_PREFIX, CAPSULA_URL_TAGS, capsulaUrlKind, capsulaUrlRef, capsulaUrlJobKey, capsulaUrlPrompt, normalizeCapsulaGuion, CAPSULA_BOT, capsulaUrlExisting, capsulaUrlStatus, sanitizeCapsuleSource, capsulaSuperseded, campanaUrlPrompt, normalizeCampanaBorrador } from './capsula-url.mjs';
 import { LIMITES, esErrorLimite, respuestaLimite, conLimite, fetchConLimite, pedirConLimite, crearPresupuesto, conReintentos } from './fetch-limite.mjs';
 // ▤ Creación de Xpacios · «Con foto o vídeo» (DCL-ddf3203078fe9471f3796130): POST /xpacio/estimar.
@@ -9308,6 +9309,7 @@ export default {
     }
     if (event && event.cron === '*/2 * * * *') {
       if (env.RECORTE_KV) ctx.waitUntil(runIdeaIA(env).catch(e => console.warn('[ideaia-telegram] cron: ' + String(e?.message || e).slice(0, 160))));
+      if (env.RECORTE_KV) ctx.waitUntil(runIdeaVersions(env).catch(e => console.warn('[ideaia-version] cron: ' + String(e?.message || e).slice(0, 160))));
       // Reparaciones silenciosas solicitadas por un administrador desde el almacenamiento privado.
       if (env.PRIVATE_IDEAS_BUCKET) ctx.waitUntil(runPrivateLinkedInRepairs(env, ctx).catch(e => console.warn('[linkedin] repair queue: ' + String(e?.message || e).slice(0, 160))));
       ctx.waitUntil(recoverMedia(env,ctx));
