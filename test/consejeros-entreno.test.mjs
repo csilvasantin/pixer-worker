@@ -30,7 +30,7 @@ test('no etiqueta otro vídeo, enlaces, audio o una URL privada',async()=>{
  const e=entorno();assert.equal((await entrenoStockHandler(e.req({url:'https://127.0.0.1/x'}),e.env,e.ctx,e.deps)).status,400);
 });
 test('sin espacio no borra etiquetas previas ni confirma el etiquetado',async()=>{
- const e=entorno({id:'a',type:'video',prompt:url,tags:Array.from({length:22},(_,i)=>'campana'+i)});
+ const e=entorno({id:'a',type:'video',prompt:url,tags:Array.from({length:48},(_,i)=>'campana'+i)});
  assert.equal((await entrenoStockHandler(e.req(),e.env,e.ctx,e.deps)).status,409);assert.equal(e.writes,0);
 });
 test('Studio: sólo importa MP4 del directorio de cápsulas y confirma la pieza real',async()=>{

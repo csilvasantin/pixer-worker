@@ -34,3 +34,16 @@ test('reimport enriches a server-verified duplicate without changing historical 
 });
 
 test("promoting an already inferred search tag to an explicit manual tag persists the change",()=>{const m={tags:["starbucks","good"],routingSource:{tags:[],comment:""},quality:"good",searchContext:{version:1}};const r=applyMetaPatch(m,{tags_add:["starbucks"]});assert.equal(r.changed,true);assert.deepEqual(r.meta.routingSource.tags,["starbucks"]);});
+
+test('48 searchable tags, including hidden topics, without fuzzy broadcast matching',()=>{
+ const manual=['cliente','ventilador3'];
+ const generated=Array.from({length:50},(_,i)=>'tema'+i);
+ const tags=inferredSearchTags({manual,generated});
+ assert.equal(tags.length,48);
+ assert.deepEqual(tags.slice(0,2),manual);
+ assert.ok(itemMatchesQuery({tags},'tema45'));
+ assert.ok(!itemMatchesQuery({tags},'#ventilador2'));
+ assert.ok(itemMatchesQuery({tags:['humanoid-robots']},'robot humanoide'));
+ assert.ok(itemMatchesQuery({tags:['digital-signage']},'cartelería digital'));
+ assert.ok(itemMatchesQuery({tags:['programación']},'programcion'));
+});

@@ -51,21 +51,21 @@ test('hashtags automáticos: catalogo · cliente · id · AAAA-MM', () => {
   assert.deepEqual(catalogoHashtags(null), []);
 });
 
-test('tope de tags 22 (antes 10): se recortan los del cliente, nunca los hashtags ni la calidad', () => {
-  assert.equal(STOCK_TAGS_MAX, 22);
-  assert.equal(STOCK_TAGS_EDIT_MAX, 22);
-  const cliente = ['admiranext', 'tiktok', 'vertical', ...Array.from({ length: 21 }, (_, i) => 'c' + (i + 1))];
+test('tope de tags 48: se recortan los del cliente, nunca los hashtags ni la calidad', () => {
+  assert.equal(STOCK_TAGS_MAX, 48);
+  assert.equal(STOCK_TAGS_EDIT_MAX, 48);
+  const cliente = ['admiranext', 'tiktok', 'vertical', ...Array.from({ length: 51 }, (_, i) => 'c' + (i + 1))];
   const tags = applyCatalogoTags(cliente, sanitizeCatalogo(ALCAMPO), { quality: 'best' });
-  assert.equal(tags.length, 22);
+  assert.equal(tags.length, 48);
   for (const t of ['catalogo', 'alcampo', 'alcampo-2026-09-10', '2026-09', 'best']) assert.ok(tags.includes(t), t);
   assert.deepEqual(tags.slice(0, 5), ['admiranext', 'tiktok', 'vertical', 'c1', 'c2'], 'los del cliente conservan el orden y se recortan por el final');
-  assert.ok(tags.includes('c14'));
-  assert.ok(!tags.includes('c15'));
+  assert.ok(tags.includes('c40'));
+  assert.ok(!tags.includes('c41'));
 });
 
 test('sin catálogo solo entra la calidad; no se repiten ni se pasa del tope', () => {
   assert.deepEqual(applyCatalogoTags(['#Tiktok', 'tiktok ', 'best'], null, { quality: 'best' }), ['tiktok', 'best']);
-  assert.equal(composeTags(Array.from({ length: 30 }, (_, i) => 't' + i)).length, 22);
+  assert.equal(composeTags(Array.from({ length: 60 }, (_, i) => 't' + i)).length, 48);
   assert.deepEqual(composeTags(['a', 'b'], ['b', 'c']), ['a', 'b', 'c']);
 });
 
