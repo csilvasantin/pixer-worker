@@ -222,7 +222,7 @@ async function generateImage(env, prompt, ref, aspect, fetchImpl) {
 }
 
 async function readIdeas(kv) {
-  const raw = await kv.get(KV_IDEAS, { cacheTtl: 0 });
+  const raw = await kv.get(KV_IDEAS, { cacheTtl: 30 });
   if (raw == null) throw new Error('ideas-kv-no-disponible');
   const d = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!d || !Array.isArray(d.ideas)) throw new Error('ideas-kv-invalido');
