@@ -1,6 +1,6 @@
 import { canonTag, hashtagsIn, STOCK_TAGS_MAX } from './stock-catalogo.mjs';
 import { parsePoster } from './stock-poster.mjs';
-export const SEARCH_TAGS_MAX = 24;
+export const SEARCH_TAGS_MAX = STOCK_TAGS_MAX;
 
 // Search evidence is never a broadcast address. Only deliberate operator tags route imports.
 export function searchContext(value) {
@@ -42,6 +42,6 @@ export function taggingEvidence(context, info, auto) {
   return { version: 1, sources: [info.comment ? 'comments' : '', info.title ? 'title' : '',
     context.description ? 'description' : '', auto.visualFrames ? 'video-frames' : ''].filter(Boolean),
     visualFrames: auto.visualFrames || 0, model: auto.model || null,
-    generatedTags: Array.isArray(auto.tags) ? auto.tags.slice(0,8) : [],
+    generatedTags: Array.isArray(auto.tags) ? auto.tags.slice(0,24) : [],
     status: auto.model ? 'classified' : 'text-fallback' };
 }

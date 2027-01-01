@@ -17,9 +17,10 @@
 
 import { sanitizeValidacion } from './stock-poster.mjs';
 
-export const STOCK_TAGS_MAX = 22; // 10 → 22 (Carlos, 14-dic-2026)
-// Tope al EDITAR etiquetas (POST /stock/:id/tags): 12 → 22 el mismo día.
-export const STOCK_TAGS_EDIT_MAX = 22;
+import {stockSearch} from './stock-search-core.mjs';
+
+export const STOCK_TAGS_MAX = 48;
+export const STOCK_TAGS_EDIT_MAX = STOCK_TAGS_MAX;
 // 30 → 80 (Carlos, 7-oct-2026): un hashtag de destino es el nombre único de un centro o de una pantalla
 // (#starbucks_paseodegracia_103_pantalla1 = 37 caracteres) y a 30 se cortaba, con dos pantallas en el mismo tag.
 export const STOCK_TAG_MAX_LEN = 80;
@@ -177,22 +178,9 @@ export function applyCatalogoTags(tags, catalogo, { quality = null, previous = n
   return composeTags(base, required, maxTags);
 }
 
-// Búsqueda libre `q=`: todas las palabras tienen que aparecer en título, prompt,
-// comentario, etiquetas, id, num o campos del catálogo.
+// API clients have historically used #1982 for a year tag as well as Stock references.
 export function itemMatchesQuery(item, q) {
-  const normalize = text => String(text || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
-    .replace(/#/g,'').replace(/[^\p{L}\p{N}_:/.-]+/gu,' ').trim().split(/\s+/)
-    .map(w=>({song:'cancion',songs:'cancion',canciones:'cancion'}[w] || canonTag(w).normalize('NFD').replace(/[\u0300-\u036f]/g,''))).join(' ');
-  const words = normalize(q).split(/\s+/).filter(Boolean);
-  if (!words.length) return true;
-  if (!item || typeof item !== 'object') return false;
-  const cat = item.catalogo && typeof item.catalogo === 'object' ? item.catalogo : {};
-  const hay = normalize([
-    item.id, item.num, item.title, item.prompt, item.comment, item.type, item.motor,
-    ...(Array.isArray(item.tags) ? item.tags : []),
-    cat.id, cat.cliente, cat.nombre, cat.producto, cat.proyecto, cat.desde, cat.hasta,
-  ].filter(v => v != null && v !== '').join('\n'));
-  return words.every(w => hay.includes(w));
+  return !q || stockSearch.prepare(q, {numericTags:true}).score(item)>0;
 }
 
 export function itemHasTag(item, tag) {
@@ -260,7 +248,7 @@ export function applyMetaPatch(meta, patch) {
   const add = (Array.isArray(patch.tags_add) ? patch.tags_add : []).map(cleanTag).filter(Boolean);
   const before = (Array.isArray(meta.tags) ? meta.tags : []).map(cleanTag).filter(Boolean);
   const base = before.filter(t => !remove.has(t)).concat(add);
-  const tags = applyCatalogoTags(base, catalogo, { quality: meta.quality || null, previous, maxTags:meta.searchContext?.version===1 ? 24 : STOCK_TAGS_MAX });
+  const tags = applyCatalogoTags(base, catalogo, { quality: meta.quality || null, previous, maxTags:STOCK_TAGS_MAX });
   const next = { ...meta, tags, catalogo };
   if (Array.isArray(meta.routingTags)) next.routingTags = [...new Set([...meta.routingTags.filter(t=>!remove.has(cleanTag(t))),...add].map(canonTag))];
   if (meta.routingSource && Array.isArray(meta.routingSource.tags)) next.routingSource = {...meta.routingSource,tags:meta.routingSource.tags.filter(t=>!remove.has(cleanTag(t))).concat(add)};
