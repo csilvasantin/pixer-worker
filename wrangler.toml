@@ -83,3 +83,12 @@ class_name = "PresenceClock"
 [[migrations]]
 tag = "presence-clock-v1"
 new_sqlite_classes = ["PresenceClock"]
+
+# Trabajos del botón derecho de Contenidos: inicio inmediato y progreso en directo.
+[[durable_objects.bindings]]
+name = "CONTENIDOS_TRABAJOS"
+class_name = "ContenidosTrabajos"
+
+[[migrations]]
+tag = "contenidos-trabajos-v1"
+new_sqlite_classes = ["ContenidosTrabajos"]
