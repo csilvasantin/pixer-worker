@@ -431,6 +431,19 @@ export async function runIdeaVersions(env, opts = {}) {
   const items = Array.isArray(indexDoc) ? indexDoc : (indexDoc.items || []);
   const todo = [];
   for (const r of requests) todo.push({ id: r.id, style: r.style || null, another: Boolean(r.another), requested: true, key: r.key });
+  // Pedidos desde el botón derecho de Contenidos en Win95 (Carlos, 1-ene-2027 21:53).
+  try {
+    const listed = await env.RECORTE_KV.list({ prefix: 'contenidos-acciones:version:' });
+    for (const k of listed.keys || []) {
+      const raw = await env.RECORTE_KV.get(k.name);
+      let v = null;
+      try { v = raw ? JSON.parse(raw) : null; } catch { v = null; }
+      if (!v || !v.job || v.estado === 'hecha' || v.estado === 'error') continue;
+      const id = k.name.slice('contenidos-acciones:version:'.length);
+      if (!id || todo.some(t => t.id === id && t.kvKey)) continue;
+      todo.unshift({ id, another: true, requested: true, kvKey: k.name, job: v.job });
+    }
+  } catch (e) { console.warn('[ideaia-version] kv contenidos: ' + String(e?.message || e).slice(0, 120)); }
   if (!opts.onlyRequests) {
     for (const m of items) {
       if (!wantsVersion(m)) continue;
@@ -449,6 +462,15 @@ export async function runIdeaVersions(env, opts = {}) {
     resultados.push({ source: t.id, ...r });
     if (r.ok || !r.pendiente) hechos++;
     if (t.key && (r.ok || (!r.pendiente && !r.ok))) await bucket.delete(t.key);
+    if (t.kvKey && (r.ok || !r.pendiente)) {
+      const estado = r.ok ? 'hecha' : 'error';
+      const jobKey = 'contenidos-acciones:job:' + t.job;
+      let job = {};
+      try { job = JSON.parse(await env.RECORTE_KV.get(jobKey) || '{}'); } catch { job = {}; }
+      const done = { ...job, job: t.job, op: 'version', pieza: t.id, estado, resultado: r.id || null, num: r.num || null, estilo: r.estilo || null, error: r.ok ? undefined : (r.error || 'error'), terminado: new Date().toISOString() };
+      await env.RECORTE_KV.put(jobKey, JSON.stringify(done));
+      await env.RECORTE_KV.put(t.kvKey, JSON.stringify({ job: t.job, estado }));
+    }
   }
   return { ok: true, resultados };
 }
