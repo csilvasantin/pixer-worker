@@ -74,6 +74,13 @@ export function buildIdeaPdf(idea) {
   add([e.agente, e.equipo, e.pata, [e.desde, e.hasta].filter(Boolean).join(' – ')].filter(Boolean).join(' · '), { size: 9.5 });
   if (e.hechoCuando) add('Hecho cuando: ' + e.hechoCuando, { size: 9.5 });
   add('Solo se ejecuta cuando Carlos decide desarrollar la idea. Su implementación termina con una demo en Win95.', { size: 9.5 });
+  if (Array.isArray(idea.versiones) && idea.versiones.length) {
+    h('Versiones gráficas (#version)');
+    for (const v of idea.versiones) {
+      add([v.estiloNombre || v.estilo, v.num ? 'Stock #' + v.num : null].filter(Boolean).join(' · '), { bold: true, gap: 2 });
+      if (v.stock) add(v.stock, { size: 9 });
+    }
+  }
 
   const objs = [];
   const put = (s) => { objs.push(s); return objs.length; };
